@@ -120,6 +120,23 @@ pub(crate) fn detect_unix_primary_mac() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct LinuxMacCandidateRank {
+    operstate_tier: u8,
+    ipv4_tier: u8,
+    hardware_tier: u8,
+    prefix_tier: u8,
+    ipv4_prio: u8,
+    iface: String,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxMacCandidate {
+    rank: LinuxMacCandidateRank,
+    mac: String,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn detect_unix_primary_mac() -> Option<String> {
     use std::collections::BTreeMap;
     use std::fs;
@@ -164,7 +181,7 @@ pub(crate) fn detect_unix_primary_mac() -> Option<String> {
     }
 
     let entries = fs::read_dir(Path::new("/sys/class/net")).ok()?;
-    let mut best: Option<((u8, u8, u8, u8, u8, String), String)> = None;
+    let mut best: Option<LinuxMacCandidate> = None;
 
     for entry in entries.flatten() {
         let iface = entry.file_name().to_string_lossy().into_owned();
@@ -185,23 +202,25 @@ pub(crate) fn detect_unix_primary_mac() -> Option<String> {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let v4_prio = ipv4_prio_by_iface.get(&iface).copied().unwrap_or(u8::MAX);
-        if operstate == "down" && v4_prio == u8::MAX {
+        let ipv4_prio = ipv4_prio_by_iface.get(&iface).copied().unwrap_or(u8::MAX);
+        if operstate == "down" && ipv4_prio == u8::MAX {
             continue;
         }
-        let not_up = u8::from(operstate != "up" && v4_prio == u8::MAX);
-        let no_v4 = u8::from(v4_prio == u8::MAX);
-        let not_hw = u8::from(!iface_dir.join("device").exists());
-        let not_lan_prefix = u8::from(
-            !iface.starts_with("en") && !iface.starts_with("eth") && !iface.starts_with("wl"),
-        );
-        let rank = (not_up, no_v4, not_hw, not_lan_prefix, v4_prio, iface);
-        match best {
-            Some((ref best_rank, _)) if &rank >= best_rank => {}
-            _ => best = Some((rank, mac)),
+        let is_lan =
+            iface.starts_with("en") || iface.starts_with("eth") || iface.starts_with("wl");
+        let rank = LinuxMacCandidateRank {
+            operstate_tier: u8::from(operstate != "up" && ipv4_prio == u8::MAX),
+            ipv4_tier: u8::from(ipv4_prio == u8::MAX),
+            hardware_tier: u8::from(!iface_dir.join("device").exists()),
+            prefix_tier: u8::from(!is_lan),
+            ipv4_prio,
+            iface,
+        };
+        if best.as_ref().is_none_or(|cur| rank < cur.rank) {
+            best = Some(LinuxMacCandidate { rank, mac });
         }
     }
-    best.map(|(_, mac)| mac)
+    best.map(|cand| cand.mac)
 }
 
 #[cfg(not(any(
