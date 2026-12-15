@@ -1,0 +1,98 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior in iwRemote
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Please check existing issues before submitting.
+        For **security vulnerabilities**, do NOT open a public issue — please use [GitHub Private Vulnerability Reporting](https://github.com/Weiney/iwRemote/security/advisories/new).
+
+  - type: input
+    id: version
+    attributes:
+      label: iwRemote Version
+      description: Version shown in Settings or release tag (e.g. v3.1.1)
+      placeholder: "v3.1.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: host_os
+    attributes:
+      label: Host OS (Controlled Machine)
+      options:
+        - Windows x64
+        - macOS (arm64)
+        - macOS (x64)
+        - Linux x64 (Wayland)
+        - Linux x64 (X11)
+        - Headless CLI (--headless-host)
+        - N/A (Controller-only issue)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: controller_platform
+    attributes:
+      label: Controller Platform
+      options:
+        - Windows x64 Desktop
+        - macOS Desktop
+        - Linux x64 Desktop
+        - iOS / iPadOS
+        - Android
+        - Web Browser
+    validations:
+      required: true
+
+  - type: dropdown
+    id: connection_mode
+    attributes:
+      label: Connection Mode
+      options:
+        - Direct LAN (:21120)
+        - Direct Tailscale / WireGuard / IPv6
+        - Self-hosted Blind Relay (--relay)
+        - iwr:// Deep Link / QR Scan
+        - Other / Local UI
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what happened vs. what you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, CLI flags, or settings needed to reproduce the behavior.
+      placeholder: |
+        1. Launch host with ...
+        2. Connect from ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or diagnostics
+      description: Paste any terminal output, crash trace, or browser console errors (redact passwords/tokens).
+      render: shell
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I have redacted any passwords, relay tokens, or private keys from logs.
+          required: true
+        - label: I searched existing issues and confirmed this is not a duplicate.
+          required: true

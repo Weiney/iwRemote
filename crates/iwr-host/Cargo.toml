@@ -1,0 +1,62 @@
+[package]
+name = "iwr-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+
+[dependencies]
+iwr-protocol = { path = "../iwr-protocol" }
+iwr-lan = { path = "../iwr-lan" }
+iwr-capture = { path = "../iwr-capture" }
+iwr-input = { path = "../iwr-input" }
+image.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rand.workspace = true
+socket2 = "0.6"
+subtle.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+libc = { workspace = true }
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true, features = [
+    "block2",
+    "NSBitmapImageRep",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSImageRep",
+    "NSPasteboard",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+    "NSThread",
+    "NSValue",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Devices_Display", "Win32_UI_Input"] }
+
+[lints]
+workspace = true

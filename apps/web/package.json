@@ -1,0 +1,39 @@
+{
+  "name": "@iwr/web",
+  "version": "3.1.1",
+  "private": true,
+  "type": "module",
+  "description": "iwRemote serverless Direct P2P browser controller",
+  "license": "MIT",
+  "author": "Weiney",
+  "homepage": "https://github.com/Weiney/iwRemote",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Weiney/iwRemote.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Weiney/iwRemote/issues"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@iwr/core": "workspace:*",
+    "@iwr/protocol": "workspace:*",
+    "@iwr/ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^5.1.0",
+    "jsdom": "^27.0.0",
+    "vite": "^7.2.0"
+  }
+}

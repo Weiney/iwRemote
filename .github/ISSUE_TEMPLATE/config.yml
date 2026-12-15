@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Policy (Private Vulnerability Reporting)
+    url: https://github.com/Weiney/iwRemote/security/advisories/new
+    about: Do NOT file public issues for security bugs. Report vulnerabilities privately here.
+  - name: Documentation & Features Reference
+    url: https://github.com/Weiney/iwRemote/blob/main/docs/features.md
+    about: Check the full feature reference, CLI flags, FAQ, and protocol/testing docs first.

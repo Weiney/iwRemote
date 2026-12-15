@@ -1,0 +1,124 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/iwr-protocol",
+    "crates/iwr-lan",
+    "crates/iwr-capture",
+    "crates/iwr-input",
+    "crates/iwr-host",
+    "crates/iwr-desktop",
+]
+
+[workspace.package]
+version = "3.1.1"
+edition = "2021"
+license = "MIT"
+authors = ["Weiney"]
+description = "Serverless end-to-end encrypted P2P remote desktop, virtual display & terminal suite across Windows, macOS, Linux, iOS/iPadOS, Android, and Web"
+repository = "https://github.com/Weiney/iwRemote"
+homepage = "https://github.com/Weiney/iwRemote"
+keywords = ["remote-desktop", "p2p", "e2ee", "virtual-display", "cross-platform"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util", "signal"] }
+tokio-tungstenite = "0.24"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chacha20poly1305 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+subtle = "2"
+rand = "0.8"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+url = "2"
+libc = "0.2"
+tao = "0.30"
+wry = { version = "0.47", features = ["transparent"] }
+core-graphics = "0.24"
+block2 = "0.5"
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", features = [
+    "block2",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSApplication",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSEvent",
+    "NSGraphics",
+    "NSImage",
+    "NSImageRep",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSPasteboard",
+    "NSResponder",
+    "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.2", features = [
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+    "NSThread",
+    "NSValue",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authentication",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Shutdown",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+redundant_homepage = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,672 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        type: string
+        required: true
+        description: "Release tag e.g. v3.1.1"
+      build_ios:
+        type: boolean
+        required: false
+        default: true
+        description: "Build unsigned iOS IPA on macos-15"
+      build_windows:
+        type: boolean
+        required: false
+        default: true
+        description: "Build Windows x64 installer and portable zip"
+      build_android:
+        type: boolean
+        required: false
+        default: true
+        description: "Build signed Android APK"
+      build_macos_arm64:
+        type: boolean
+        required: false
+        default: true
+        description: "Build macOS arm64"
+      build_macos_x64:
+        type: boolean
+        required: false
+        default: true
+        description: "Build macOS x64 (Intel Mac)"
+      build_linux:
+        type: boolean
+        required: false
+        default: true
+        description: "Build Linux x64 packages"
+      force_rebuild:
+        type: boolean
+        required: false
+        default: false
+        description: "Rebuild and overwrite existing release assets"
+      publish_release:
+        type: boolean
+        required: false
+        default: true
+        description: "Create/update GitHub Release with SHA256SUMS.txt"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan Release Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      need_ios: ${{ steps.resolve.outputs.need_ios }}
+      need_windows: ${{ steps.resolve.outputs.need_windows }}
+      need_android: ${{ steps.resolve.outputs.need_android }}
+      need_macos_arm64: ${{ steps.resolve.outputs.need_macos_arm64 }}
+      need_macos_x64: ${{ steps.resolve.outputs.need_macos_x64 }}
+      need_macos: ${{ steps.resolve.outputs.need_macos }}
+      need_linux: ${{ steps.resolve.outputs.need_linux }}
+      need_web: ${{ steps.resolve.outputs.need_web }}
+    steps:
+      - name: Resolve tag and inspect existing release assets
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag_name }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "Resolved release tag is empty" >&2
+            exit 1
+          fi
+
+          ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.assets[].name' 2>/dev/null || true)"
+          has_asset() {
+            printf '%s\n' "$ASSETS" | grep -Fxq "$1"
+          }
+
+          FORCE_REBUILD="false"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            FORCE_REBUILD="true"
+          fi
+
+          want_target() {
+            local requested="$1"
+            local primary_asset="$2"
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "$requested" != "true" ]; then
+              echo "false"
+            elif [ "$FORCE_REBUILD" != "true" ] && has_asset "$primary_asset"; then
+              echo "false"
+            else
+              echo "true"
+            fi
+          }
+
+          NEED_IOS="$(want_target "${{ inputs.build_ios }}" "iwRemote-ios-unsigned.ipa")"
+          NEED_WINDOWS="$(want_target "${{ inputs.build_windows }}" "iwRemote-windows-x64.exe")"
+          NEED_ANDROID="$(want_target "${{ inputs.build_android }}" "iwRemote-android.apk")"
+          NEED_MACOS_ARM64="$(want_target "${{ inputs.build_macos_arm64 }}" "iwRemote-macos-arm64.dmg")"
+          NEED_MACOS_X64="$(want_target "${{ inputs.build_macos_x64 }}" "iwRemote-macos-x64.dmg")"
+          NEED_LINUX="$(want_target "${{ inputs.build_linux }}" "iwRemote-linux-x64.deb")"
+          NEED_WEB="$(want_target "true" "iwRemote-web.zip")"
+
+          if [ "$NEED_MACOS_ARM64" = "true" ] || [ "$NEED_MACOS_X64" = "true" ]; then
+            NEED_MACOS="true"
+          else
+            NEED_MACOS="false"
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "need_ios=$NEED_IOS"
+            echo "need_windows=$NEED_WINDOWS"
+            echo "need_android=$NEED_ANDROID"
+            echo "need_macos_arm64=$NEED_MACOS_ARM64"
+            echo "need_macos_x64=$NEED_MACOS_X64"
+            echo "need_macos=$NEED_MACOS"
+            echo "need_linux=$NEED_LINUX"
+            echo "need_web=$NEED_WEB"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release plan for $TAG:"
+          echo "  force_rebuild=$FORCE_REBUILD"
+          echo "  existing assets: ${ASSETS:-<none>}"
+          echo "  need_ios=$NEED_IOS need_macos_arm64=$NEED_MACOS_ARM64 need_macos_x64=$NEED_MACOS_X64 (need_macos=$NEED_MACOS)"
+          echo "  need_windows=$NEED_WINDOWS need_android=$NEED_ANDROID need_linux=$NEED_LINUX need_web=$NEED_WEB"
+
+  build-macos:
+    name: Build macOS (arm64 & x64)
+    needs: plan
+    if: ${{ needs.plan.outputs.need_macos == 'true' }}
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust toolchain (macOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ (needs.plan.outputs.need_macos_arm64 == 'true' && needs.plan.outputs.need_macos_x64 == 'true') && 'aarch64-apple-darwin,x86_64-apple-darwin' || (needs.plan.outputs.need_macos_arm64 == 'true' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin') }}
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build web frontend
+        run: pnpm --filter @iwr/web build
+
+      - name: Build & package macOS (arm64)
+        if: ${{ needs.plan.outputs.need_macos_arm64 == 'true' }}
+        env:
+          IWR_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
+          IWR_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+        run: |
+          cargo build --locked --release -p iwr-desktop --target aarch64-apple-darwin
+          node scripts/package-macos.mjs \
+            --bin target/aarch64-apple-darwin/release/iwRemote \
+            --arch arm64 \
+            --out-dir dist-release
+
+      - name: Build & package macOS (x64)
+        if: ${{ needs.plan.outputs.need_macos_x64 == 'true' }}
+        env:
+          IWR_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
+          IWR_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+        run: |
+          cargo build --locked --release -p iwr-desktop --target x86_64-apple-darwin
+          node scripts/package-macos.mjs \
+            --bin target/x86_64-apple-darwin/release/iwRemote \
+            --arch x64 \
+            --out-dir dist-release
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS (IPA)
+    needs: plan
+    if: ${{ needs.plan.outputs.need_ios == 'true' }}
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: pods-${{ runner.os }}-${{ hashFiles('apps/mobile/package.json', 'pnpm-lock.yaml') }}
+          restore-keys: |
+            pods-${{ runner.os }}-
+
+      - name: Build mobile web bundle
+        run: pnpm --filter @iwr/mobile build
+
+      - name: Generate and patch iOS Capacitor project
+        run: pnpm --filter @iwr/mobile add:ios
+
+      - name: Sync Capacitor iOS project
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            pnpm --filter @iwr/mobile sync:ios && break
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 5
+          done
+
+      - name: Archive and package unsigned iOS IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          IOS_APP_DIR="apps/mobile/ios/App"
+          ARCHIVE_PATH="$RUNNER_TEMP/iwRemote.xcarchive"
+          rm -rf "$ARCHIVE_PATH"
+
+          if [ -f "$IOS_APP_DIR/Podfile" ] && [ ! -d "$IOS_APP_DIR/App.xcworkspace" ]; then
+            (cd "$IOS_APP_DIR" && pod install)
+          fi
+
+          if [ -d "$IOS_APP_DIR/App.xcworkspace" ]; then
+            xcodebuild \
+              -workspace "$IOS_APP_DIR/App.xcworkspace" \
+              -scheme App \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -archivePath "$ARCHIVE_PATH" \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              AD_HOC_CODE_SIGNING_ALLOWED=YES \
+              archive
+          elif [ -d "$IOS_APP_DIR/App.xcodeproj" ]; then
+            xcodebuild \
+              -project "$IOS_APP_DIR/App.xcodeproj" \
+              -scheme App \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -archivePath "$ARCHIVE_PATH" \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              AD_HOC_CODE_SIGNING_ALLOWED=YES \
+              archive
+          else
+            echo "Neither App.xcworkspace nor App.xcodeproj found in $IOS_APP_DIR" >&2
+            exit 1
+          fi
+
+          IPA_STAGE="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$IPA_STAGE"
+          mkdir -p "$IPA_STAGE/Payload"
+          /usr/bin/ditto "$ARCHIVE_PATH/Products/Applications/App.app" "$IPA_STAGE/Payload/App.app"
+          (cd "$IPA_STAGE" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/dist-release/iwRemote-ios-unsigned.ipa" Payload)
+
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-ios
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64)
+    needs: plan
+    if: ${{ needs.plan.outputs.need_windows == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - name: Configure MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web frontend
+        run: pnpm --filter @iwr/web build
+
+      - name: Build Windows desktop binary
+        run: cargo build --locked --release -p iwr-desktop --target x86_64-pc-windows-msvc
+
+      - name: Package Windows release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
+          $binSrc = "target/x86_64-pc-windows-msvc/release/iwRemote.exe"
+          Copy-Item -Path $binSrc -Destination "dist-release/iwRemote-windows-x64.exe" -Force
+
+          $stage = Join-Path $env:RUNNER_TEMP "win-portable"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Path $binSrc -Destination (Join-Path $stage "iwRemote.exe") -Force
+          Copy-Item -Path "README.md" -Destination (Join-Path $stage "README.md") -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist-release/iwRemote-windows-x64-portable.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (APK)
+    needs: plan
+    if: ${{ needs.plan.outputs.need_android == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: android-gradle-${{ runner.os }}-${{ hashFiles('apps/mobile/package.json', 'pnpm-lock.yaml') }}
+          restore-keys: |
+            android-gradle-${{ runner.os }}-
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build mobile web bundle
+        run: pnpm --filter @iwr/mobile build
+
+      - name: Generate and patch Android Capacitor project
+        run: pnpm --filter @iwr/mobile add:android
+
+      - name: Sync Capacitor Android project
+        run: pnpm --filter @iwr/mobile sync:android
+
+      - name: Patch Capacitor Android project
+        run: pnpm --filter @iwr/mobile patch:android
+
+      - name: Build, align, and sign Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$ANDROID_SDK_DIR"
+          export ANDROID_SDK_ROOT="$ANDROID_SDK_DIR"
+          export PATH="$ANDROID_SDK_DIR/cmdline-tools/latest/bin:$ANDROID_SDK_DIR/platform-tools:$PATH"
+
+          (set +o pipefail; yes | sdkmanager --licenses >/dev/null 2>&1 || true)
+          if [ ! -d "$ANDROID_SDK_DIR/platforms/android-35" ] || [ ! -d "$ANDROID_SDK_DIR/build-tools/35.0.0" ]; then
+            sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+          export GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx2048m -Dkotlin.daemon.jvmargs=-Xmx1536m"
+          (cd apps/mobile/android && chmod +x gradlew && ./gradlew assembleRelease --no-daemon --stacktrace)
+
+          APK_OUT_DIR="apps/mobile/android/app/build/outputs/apk/release"
+          if [ -f "$APK_OUT_DIR/app-release-unsigned.apk" ]; then
+            RAW_APK="$APK_OUT_DIR/app-release-unsigned.apk"
+          elif [ -f "$APK_OUT_DIR/app-release.apk" ]; then
+            RAW_APK="$APK_OUT_DIR/app-release.apk"
+          else
+            echo "No release APK found in $APK_OUT_DIR" >&2
+            ls -la "$APK_OUT_DIR" || true
+            exit 1
+          fi
+
+          if [ -d "$ANDROID_SDK_DIR/build-tools/35.0.0" ]; then
+            BUILD_TOOLS_DIR="$ANDROID_SDK_DIR/build-tools/35.0.0"
+          else
+            BUILD_TOOLS_DIR="$(ls -1d "$ANDROID_SDK_DIR/build-tools"/* | sort -V | tail -n 1)"
+          fi
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+          mkdir -p dist-release
+          KEYSTORE_PATH="$RUNNER_TEMP/iwr-release.jks"
+          ALIGNED_APK="$RUNNER_TEMP/iwr-android-aligned.apk"
+          rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-iwremote}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+          else
+            KS_PASS="iwremote-ephemeral-release"
+            KEY_ALIAS="iwremote"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$KS_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=iwRemote, OU=Release, O=iwRemote, L=Unknown, S=Unknown, C=US"
+          fi
+
+          "$ZIPALIGN" -p -f 4 "$RAW_APK" "$ALIGNED_APK"
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-pass "pass:${KS_PASS}" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:${KEY_PASS}" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$GITHUB_WORKSPACE/dist-release/iwRemote-android.apk" \
+            "$ALIGNED_APK"
+          "$APKSIGNER" verify --verbose "$GITHUB_WORKSPACE/dist-release/iwRemote-android.apk"
+          rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x64)
+    needs: plan
+    if: ${{ needs.plan.outputs.need_linux == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libx11-dev \
+            libxtst-dev \
+            dpkg-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web frontend
+        run: pnpm --filter @iwr/web build
+
+      - name: Build Linux desktop binary
+        run: cargo build --locked --release -p iwr-desktop --target x86_64-unknown-linux-gnu
+
+      - name: Package Linux release artifacts
+        run: >
+          node scripts/package-linux.mjs
+          --bin target/x86_64-unknown-linux-gnu/release/iwRemote
+          --arch x64
+          --out-dir dist-release
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Web Bundle, Checksums & GitHub Release
+    needs: [plan, build-macos, build-ios, build-windows, build-android, build-linux]
+    if: always() && needs.plan.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        if: ${{ needs.plan.outputs.need_web == 'true' }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web frontend
+        if: ${{ needs.plan.outputs.need_web == 'true' }}
+        run: pnpm --filter @iwr/web build
+
+      - name: Package web static bundle
+        if: ${{ needs.plan.outputs.need_web == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          if command -v zip >/dev/null 2>&1; then
+            (cd apps/web/dist && zip -qr "$GITHUB_WORKSPACE/release-assets/iwRemote-web.zip" .)
+          else
+            python3 -c 'import shutil; shutil.make_archive("release-assets/iwRemote-web", "zip", "apps/web/dist")'
+          fi
+
+      - name: Download cloud build artifacts
+        if: ${{ needs.plan.outputs.need_macos == 'true' || needs.plan.outputs.need_ios == 'true' || needs.plan.outputs.need_windows == 'true' || needs.plan.outputs.need_android == 'true' || needs.plan.outputs.need_linux == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Collect pre-existing GitHub Release assets & generate SHA256SUMS.txt
+        id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          GENERATE_NOTES="true"
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release download "$TAG" -R "${GITHUB_REPOSITORY}" -D release-assets --skip-existing
+            BODY="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.body // ""' 2>/dev/null || true)"
+            if [ -n "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+              GENERATE_NOTES="false"
+            fi
+          fi
+          echo "generate_notes=$GENERATE_NOTES" >> "$GITHUB_OUTPUT"
+          rm -f release-assets/SHA256SUMS.txt release-assets/SHA256SUMS.txt.sig
+
+          cd release-assets
+          if [ -z "$(ls -A .)" ]; then
+            echo "No release assets found locally or in release $TAG" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt (optional Ed25519)
+        env:
+          IWR_RELEASE_SIGNING_KEY: ${{ secrets.IWR_RELEASE_SIGNING_KEY }}
+        run: |
+          node -e 'import("./scripts/release-hybrid.mjs").then((m) => { const s = m.signSha256SumsIfConfigured("release-assets/SHA256SUMS.txt"); if (s) console.log("Signed:", s); })'
+
+      - name: Upload combined release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iwRemote-all-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          generate_release_notes: ${{ steps.collect.outputs.generate_notes == 'true' }}
+          files: release-assets/*

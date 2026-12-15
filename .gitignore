@@ -1,0 +1,58 @@
+# Dependencies
+node_modules/
+
+# Rust build artifacts (keep Cargo.lock tracked)
+/target/
+**/*.rs.bk
+
+# Frontend & mobile build outputs (keep pnpm-lock.yaml tracked)
+dist/
+apps/*/dist/
+packages/*/dist/
+*.tsbuildinfo
+
+# Capacitor generated native projects
+apps/mobile/ios/
+apps/mobile/android/
+
+# Test & QA outputs
+test-results/
+playwright-report/
+.playwright-cli/
+blob-report/
+coverage/
+
+# Release & packaging artifacts
+release/
+dist-release/
+/iwRemote-*.zip
+*.dmg
+*.ipa
+*.deb
+*.AppImage
+*.xcarchive
+*.xcarchive.zip
+
+# OS, editor & local temporary files
+.DS_Store
+.debug-journal.md
+.env
+.env.*
+!.env.example
+
+# Local relay / private notes & credentials
+*.relay.md
+untitled.relay.md
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+
+# AI / agent / local tooling state
+.omo/
+.claude/
+.gemini/
+.orca/

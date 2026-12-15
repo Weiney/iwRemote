@@ -1,0 +1,50 @@
+name: Feature Request / 功能建议
+description: Propose a new feature or enhancement for iwRemote
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Component / Platform
+      options:
+        - Protocol & Cryptography
+        - Video / Virtual Display (VDD / Snug / Wayland)
+        - Input / Touch / Apple Pencil / Keyboard
+        - Security / Privacy Curtain / Lock Screen
+        - Mobile (iOS / iPadOS / Android)
+        - Terminal / File Transfer / Workbench
+        - Desktop UI / UX
+        - Packaging / CLI / Relay
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow gap or limitation does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI flag, or UI interaction you envision.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Willingness to contribute
+      options:
+        - label: I would be interested in submitting a PR for this feature (optional).
+          required: false

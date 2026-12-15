@@ -1,0 +1,351 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { H264_FLAG_KEYFRAME, type DirectVideoFrame } from "@iwr/protocol";
+import {
+  createH264CanvasDecoder,
+  extractAvcCodecFromAnnexB,
+  isWebCodecsH264Available,
+  probeH264DecoderSupport,
+} from "../../src/viewer/h264Decode";
+import { createVideoPipeline } from "../../src/viewer/videoPipeline";
+
+interface FakeVideoFrame {
+  readonly timestamp: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  readonly codedWidth: number;
+  readonly codedHeight: number;
+  closed: boolean;
+  readonly close: () => void;
+}
+
+class MockEncodedVideoChunk {
+  readonly type: "key" | "delta";
+  readonly timestamp: number;
+  readonly byteLength: number;
+  readonly data: Uint8Array;
+
+  constructor(init: { type: "key" | "delta"; timestamp: number; data: BufferSource }) {
+    this.type = init.type;
+    this.timestamp = init.timestamp;
+    this.data =
+      init.data instanceof Uint8Array
+        ? new Uint8Array(init.data)
+        : new Uint8Array(init.data as ArrayBuffer);
+    this.byteLength = this.data.byteLength;
+  }
+}
+
+class MockVideoDecoder {
+  static instances: MockVideoDecoder[] = [];
+  static isConfigSupportedImpl: (
+    cfg: VideoDecoderConfig,
+  ) => Promise<{ supported: boolean; config?: VideoDecoderConfig }> = async (config) => ({
+    supported: true,
+    config,
+  });
+  static autoEmitOutput = true;
+
+  static isConfigSupported(
+    cfg: VideoDecoderConfig,
+  ): Promise<{ supported: boolean; config?: VideoDecoderConfig }> {
+    return MockVideoDecoder.isConfigSupportedImpl(cfg);
+  }
+
+  state: CodecState = "unconfigured";
+  decodeQueueSize = 0;
+  configuredWith: VideoDecoderConfig[] = [];
+  decodedChunks: MockEncodedVideoChunk[] = [];
+  emittedFrames: FakeVideoFrame[] = [];
+  readonly outputCb: (frame: VideoFrame) => void;
+  readonly errorCb: (err: DOMException) => void;
+
+  constructor(init: VideoDecoderInit) {
+    this.outputCb = init.output;
+    this.errorCb = init.error;
+    MockVideoDecoder.instances.push(this);
+  }
+
+  configure(config: VideoDecoderConfig): void {
+    this.state = "configured";
+    this.configuredWith.push(config);
+  }
+
+  decode(chunk: EncodedVideoChunk): void {
+    const c = chunk as unknown as MockEncodedVideoChunk;
+    this.decodedChunks.push(c);
+    if (!MockVideoDecoder.autoEmitOutput) return;
+    this.emitFrameForTimestamp(c.timestamp, this.configuredWith.at(-1));
+  }
+
+  emitFrameForTimestamp(timestamp: number, cfg?: VideoDecoderConfig): FakeVideoFrame {
+    const w = cfg?.codedWidth ?? 1280;
+    const h = cfg?.codedHeight ?? 720;
+    const frame: FakeVideoFrame = {
+      timestamp,
+      displayWidth: w,
+      displayHeight: h,
+      codedWidth: w,
+      codedHeight: h,
+      closed: false,
+      close() {
+        this.closed = true;
+      },
+    };
+    this.emittedFrames.push(frame);
+    this.outputCb(frame as unknown as VideoFrame);
+    return frame;
+  }
+
+  close(): void {
+    this.state = "closed";
+  }
+}
+
+function installWebCodecsMock(): void {
+  MockVideoDecoder.instances = [];
+  MockVideoDecoder.autoEmitOutput = true;
+  MockVideoDecoder.isConfigSupportedImpl = async (config) => ({ supported: true, config });
+  (globalThis as Record<string, unknown>).VideoDecoder = MockVideoDecoder;
+  (globalThis as Record<string, unknown>).EncodedVideoChunk = MockEncodedVideoChunk;
+}
+
+function makeKeyAnnexB(profile = 0x42, constraints = 0xc0, level = 0x1f): Uint8Array {
+  return new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x67, profile, constraints, level, 0x80,
+    0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38, 0x80,
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
+  ]);
+}
+
+function makeDeltaAnnexB(): Uint8Array {
+  return new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22]);
+}
+
+async function flushMicrotasks(turns = 6): Promise<void> {
+  for (let i = 0; i < turns; i++) {
+    await Promise.resolve();
+  }
+}
+
+describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline integration", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    delete (globalThis as Record<string, unknown>).VideoDecoder;
+    delete (globalThis as Record<string, unknown>).EncodedVideoChunk;
+  });
+
+  it("extracts avc1.PPCCLL from Annex-B SPS NALUs including emulation-prevention bytes", () => {
+    expect(extractAvcCodecFromAnnexB(makeKeyAnnexB(0x42, 0xc0, 0x1f))).toBe("avc1.42c01f");
+    expect(extractAvcCodecFromAnnexB(makeKeyAnnexB(0x64, 0x00, 0x28))).toBe("avc1.640028");
+
+    // 3-byte start code + RBSP 00 00 03 escape before level_idc
+    const escapedSps = new Uint8Array([0x00, 0x00, 0x01, 0x67, 0x00, 0x00, 0x03, 0x1e]);
+    expect(extractAvcCodecFromAnnexB(escapedSps)).toBe("avc1.00001e");
+    expect(extractAvcCodecFromAnnexB(makeDeltaAnnexB())).toBeNull();
+  });
+
+  it("probes VideoDecoder.isConfigSupported with plain-config fallback when optimizeForLatency throws", async () => {
+    expect(isWebCodecsH264Available()).toBe(false);
+    expect(await probeH264DecoderSupport()).toBe(false);
+
+    installWebCodecsMock();
+    expect(isWebCodecsH264Available()).toBe(true);
+    MockVideoDecoder.isConfigSupportedImpl = async (cfg) => {
+      if ("optimizeForLatency" in cfg) {
+        throw new TypeError("optimizeForLatency unsupported");
+      }
+      return { supported: true, config: cfg };
+    };
+    expect(await probeH264DecoderSupport("avc1.42c01f")).toBe(true);
+
+    MockVideoDecoder.isConfigSupportedImpl = async () => ({ supported: false });
+    expect(await probeH264DecoderSupport("avc1.42c01f")).toBe(false);
+  });
+
+  it("draws H.264 key/delta frames to canvas via videoPipeline and closes VideoFrame in finally even on draw failure", async () => {
+    installWebCodecsMock();
+    const drawImage = vi.fn();
+    const fakeCtx = {
+      imageSmoothingEnabled: false,
+      drawImage,
+    } as unknown as CanvasRenderingContext2D;
+    const canvas = document.createElement("canvas");
+    vi.spyOn(canvas, "getContext").mockReturnValue(fakeCtx);
+
+    const acks: number[] = [];
+    const dims: Array<{ width: number; height: number }> = [];
+    let firstFrameCount = 0;
+
+    const pipeline = createVideoPipeline({
+      getCanvas: () => canvas,
+      ackFrame: (seq) => acks.push(seq),
+      onDimensions: (d) => dims.push(d),
+      onFirstFrame: () => {
+        firstFrameCount += 1;
+      },
+    });
+
+    const mkFrame = (
+      seq: number,
+      isKey: boolean,
+      width = 1280,
+      height = 720,
+      bytes = isKey ? makeKeyAnnexB() : makeDeltaAnnexB(),
+    ): DirectVideoFrame => ({
+      codec: "h264",
+      seq,
+      width,
+      height,
+      timestampMs: seq * 16,
+      flags: isKey ? H264_FLAG_KEYFRAME : 0,
+      bytes,
+    });
+
+    // Delta before initial keyframe is dropped safely and ACKed without instantiating VideoDecoder
+    pipeline.enqueue(mkFrame(1, false), true);
+    await flushMicrotasks();
+    expect(acks).toContain(1);
+    expect(MockVideoDecoder.instances).toHaveLength(0);
+
+    // Keyframe + delta decode in strict arrival order, paint to 2D canvas, and close every VideoFrame
+    pipeline.enqueue(mkFrame(2, true), true);
+    pipeline.enqueue(mkFrame(3, false), true);
+    await flushMicrotasks();
+
+    expect(MockVideoDecoder.instances).toHaveLength(1);
+    const dec = MockVideoDecoder.instances[0]!;
+    expect(dec.configuredWith[0]?.codec).toBe("avc1.42c01f");
+    expect(dec.decodedChunks.map((c) => c.type)).toEqual(["key", "delta"]);
+    expect(drawImage).toHaveBeenCalledTimes(2);
+    expect(firstFrameCount).toBe(1);
+    expect(dims).toEqual([{ width: 1280, height: 720 }]);
+    expect(dec.emittedFrames.every((f) => f.closed)).toBe(true);
+
+    // If canvas drawImage throws, VideoFrame.close() MUST still execute in finally!
+    drawImage.mockImplementationOnce(() => {
+      throw new Error("simulated canvas GPU fault");
+    });
+    const decoderUnit = createH264CanvasDecoder({
+      onDecodedFrame: ({ videoFrame }) => {
+        fakeCtx.drawImage(videoFrame, 0, 0);
+      },
+    });
+    let settled = false;
+    decoderUnit.enqueue({
+      seq: 10,
+      width: 640,
+      height: 360,
+      flags: H264_FLAG_KEYFRAME,
+      bytes: makeKeyAnnexB(),
+      startedAt: 0,
+      onSettled: () => {
+        settled = true;
+      },
+    });
+    await expect(
+      (async () => {
+        await flushMicrotasks();
+      })(),
+    ).resolves.toBeUndefined();
+    const unitDec = MockVideoDecoder.instances[1]!;
+    expect(unitDec.emittedFrames[0]?.closed).toBe(true);
+    expect(settled).toBe(true);
+
+    decoderUnit.dispose();
+    pipeline.dispose();
+  });
+
+  it("resets decoder on resolution change or error, ignores stale async callbacks while still closing stale VideoFrames", async () => {
+    installWebCodecsMock();
+    MockVideoDecoder.autoEmitOutput = false;
+
+    const decodedSeqs: number[] = [];
+    const errors: unknown[] = [];
+    const settledSeqs: number[] = [];
+
+    const decoder = createH264CanvasDecoder({
+      onDecodedFrame: ({ seq }) => decodedSeqs.push(seq),
+      onError: (err) => errors.push(err),
+    });
+
+    decoder.enqueue({
+      seq: 1,
+      width: 1280,
+      height: 720,
+      flags: H264_FLAG_KEYFRAME,
+      bytes: makeKeyAnnexB(),
+      startedAt: 0,
+      onSettled: () => settledSeqs.push(1),
+    });
+    await flushMicrotasks();
+    const firstInstance = MockVideoDecoder.instances[0]!;
+    expect(firstInstance.decodedChunks).toHaveLength(1);
+    const staleTimestamp = firstInstance.decodedChunks[0]!.timestamp;
+
+    // Resolution change (1280x720 -> 640x360) closes old decoder, settles pending seq 1, and spins up new generation
+    MockVideoDecoder.autoEmitOutput = true;
+    decoder.enqueue({
+      seq: 2,
+      width: 640,
+      height: 360,
+      flags: H264_FLAG_KEYFRAME,
+      bytes: makeKeyAnnexB(0x42, 0xe0, 0x1e),
+      startedAt: 16,
+      onSettled: () => settledSeqs.push(2),
+    });
+    decoder.enqueue({
+      seq: 3,
+      width: 640,
+      height: 360,
+      flags: 0,
+      bytes: makeDeltaAnnexB(),
+      startedAt: 32,
+      onSettled: () => settledSeqs.push(3),
+    });
+    await flushMicrotasks();
+
+    expect(firstInstance.state).toBe("closed");
+    expect(settledSeqs).toEqual([1, 2, 3]);
+    expect(decodedSeqs).toEqual([2, 3]);
+
+    // Stale async output arriving late from firstInstance must NOT fire onDecodedFrame, yet MUST close the VideoFrame!
+    const lateStaleFrame = firstInstance.emitFrameForTimestamp(staleTimestamp, {
+      codec: "avc1.42c01f",
+      codedWidth: 1280,
+      codedHeight: 720,
+    });
+    expect(lateStaleFrame.closed).toBe(true);
+    expect(decodedSeqs).toEqual([2, 3]);
+
+    // Error on secondInstance resets cleanly, drops post-error delta, and recovers on next keyframe
+    const secondInstance = MockVideoDecoder.instances[1]!;
+    secondInstance.errorCb(new DOMException("hardware decode error", "EncodingError"));
+    expect(errors).toHaveLength(1);
+    expect(secondInstance.state).toBe("closed");
+
+    decoder.enqueue({
+      seq: 4,
+      width: 640,
+      height: 360,
+      flags: 0,
+      bytes: makeDeltaAnnexB(),
+      startedAt: 48,
+      onSettled: () => settledSeqs.push(4),
+    });
+    decoder.enqueue({
+      seq: 5,
+      width: 640,
+      height: 360,
+      flags: H264_FLAG_KEYFRAME,
+      bytes: makeKeyAnnexB(),
+      startedAt: 64,
+      onSettled: () => settledSeqs.push(5),
+    });
+    await flushMicrotasks();
+
+    expect(decodedSeqs).toEqual([2, 3, 5]);
+    expect(settledSeqs).toEqual([1, 2, 3, 4, 5]);
+
+    decoder.dispose();
+  });
+});

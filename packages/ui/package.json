@@ -1,0 +1,46 @@
+{
+  "name": "@iwr/ui",
+  "version": "3.1.1",
+  "private": true,
+  "type": "module",
+  "description": "iwRemote Container-Query UI, Canvas viewer, touch/trackpad engine, and PTY terminal",
+  "license": "MIT",
+  "author": "Weiney",
+  "homepage": "https://github.com/Weiney/iwRemote",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Weiney/iwRemote.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Weiney/iwRemote/issues"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@iwr/core": "workspace:*",
+    "@iwr/protocol": "workspace:*",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "lucide-react": "^0.548.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.9.0",
+    "@testing-library/react": "^16.3.0",
+    "@testing-library/user-event": "^14.6.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.0",
+    "jsdom": "^27.0.0",
+    "vite": "^7.2.0"
+  }
+}

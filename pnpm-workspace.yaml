@@ -1,0 +1,14 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+supportedArchitectures:
+  os:
+    - current
+  cpu:
+    - x64
+    - arm64
+
+# pnpm >= 11: packages allowed to run install/build scripts
+allowBuilds:
+  esbuild: true

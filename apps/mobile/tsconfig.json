@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "allowJs": true,
+    "checkJs": true,
+    "types": ["vite/client", "node"]
+  },
+  "include": ["src", "test", "scripts", "vite.config.ts", "capacitor.config.ts"]
+}
