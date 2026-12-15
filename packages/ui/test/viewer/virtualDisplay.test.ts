@@ -271,6 +271,43 @@ describe("virtualDisplay mobile viewport snapping & steady-state gate", () => {
       height: 2028,
       scaleFactor: 2,
     });
+
+    // When a portrait-locked phone browser rotates to 852x393, .iwr-stage--safe-virtual has top=8px, bottom=106px
+    // (rect = 852x279). Restoring applied safe insets before swapping prevents double-subtracting (2492) and stays 1080x2028.
+    const rotatedSafeStage = document.createElement("div");
+    rotatedSafeStage.className = "iwr-stage iwr-stage--fit iwr-stage--safe-virtual";
+    rotatedSafeStage.style.top = "8px";
+    rotatedSafeStage.style.bottom = "106px";
+    rotatedSafeStage.style.left = "0px";
+    rotatedSafeStage.style.right = "0px";
+    rotatedSafeStage.getBoundingClientRect = () => ({
+      x: 0,
+      y: 8,
+      left: 0,
+      top: 8,
+      right: 852,
+      bottom: 287,
+      width: 852,
+      height: 279,
+      toJSON: () => ({}),
+    });
+    document.body.appendChild(rotatedSafeStage);
+    try {
+      expect(
+        measureVirtualDisplayPhysical(rotatedSafeStage, {
+          isMobileApp: false,
+          isTouchMobile: true,
+          preferLandscape: false,
+          isMacSnugHost: false,
+        }),
+      ).toEqual({
+        width: 1080,
+        height: 2028,
+        scaleFactor: 2,
+      });
+    } finally {
+      rotatedSafeStage.remove();
+    }
   });
 
   it("shouldEmitViewportUpdate suppresses status-bar, safe-area, keyboard, and browser-bar jitter while passing orientation flips, DPI changes, and Split View", () => {

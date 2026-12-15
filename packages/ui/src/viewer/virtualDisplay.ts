@@ -171,15 +171,31 @@ function getDevicePixelRatio(): number {
     : 1;
 }
 
-function hasAppliedSafeInsets(stageEl: HTMLElement | null): boolean {
-  if (!stageEl || !stageEl.classList?.contains("iwr-stage--safe-virtual")) return false;
-  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") return false;
+function readAppliedSafeInsets(stageEl: HTMLElement | null): {
+  readonly applied: boolean;
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+} {
+  if (!stageEl || !stageEl.classList?.contains("iwr-stage--safe-virtual")) {
+    return { applied: false, top: 0, bottom: 0, left: 0, right: 0 };
+  }
+  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+    return { applied: false, top: 0, bottom: 0, left: 0, right: 0 };
+  }
   const cs = window.getComputedStyle(stageEl);
-  const top = Number.parseFloat(cs.top) || 0;
-  const bottom = Number.parseFloat(cs.bottom) || 0;
-  const left = Number.parseFloat(cs.left) || 0;
-  const right = Number.parseFloat(cs.right) || 0;
-  return top > 0 || bottom > 0 || left > 0 || right > 0;
+  const top = Math.max(0, Number.parseFloat(cs.top) || 0);
+  const bottom = Math.max(0, Number.parseFloat(cs.bottom) || 0);
+  const left = Math.max(0, Number.parseFloat(cs.left) || 0);
+  const right = Math.max(0, Number.parseFloat(cs.right) || 0);
+  return {
+    applied: top > 0 || bottom > 0 || left > 0 || right > 0,
+    top,
+    bottom,
+    left,
+    right,
+  };
 }
 
 function isPhoneViewport(rawW: number, rawH: number): boolean {
@@ -195,15 +211,16 @@ function measureRawViewport(
   opts?: MeasureViewportOptions,
 ): ViewportSnapshot {
   const rect = stageEl?.getBoundingClientRect();
+  const safeInsets = readAppliedSafeInsets(stageEl);
   let rawW =
     rect && rect.width > 0
-      ? rect.width
+      ? rect.width + safeInsets.left + safeInsets.right
       : typeof window !== "undefined" && window.innerWidth > 0
         ? window.innerWidth
         : 1280;
   let rawH =
     rect && rect.height > 0
-      ? rect.height
+      ? rect.height + safeInsets.top + safeInsets.bottom
       : typeof window !== "undefined" && window.innerHeight > 0
         ? window.innerHeight
         : 720;
@@ -273,8 +290,9 @@ function measureSafeVirtualCssSize(
 ): { readonly cssW: number; readonly cssH: number; readonly dpr: number; readonly isPhone: boolean } {
   const dpr = getDevicePixelRatio();
   const rect = stageEl?.getBoundingClientRect();
+  const safeInsets = readAppliedSafeInsets(stageEl);
   if (
-    hasAppliedSafeInsets(stageEl) &&
+    safeInsets.applied &&
     rect &&
     rect.width > 0 &&
     rect.height > 0 &&
