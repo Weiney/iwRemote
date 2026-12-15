@@ -175,7 +175,20 @@ impl MacosDockAutoHideGuard {
     #[cfg(test)]
     pub(crate) fn test_set_fail_next_set_false(&self, count: usize) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let DockBackend::Simulated { fail_next_set_false, .. } = &mut guard.backend { *fail_next_set_false = count; }
+        match &mut guard.backend {
+            DockBackend::Simulated { fail_next_set_false, .. } => *fail_next_set_false = count,
+            #[cfg(target_os = "macos")]
+            DockBackend::Real => {}
+        }
+    }
+    #[cfg(test)]
+    fn test_set_autohide(&self, next: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut guard.backend {
+            DockBackend::Simulated { autohide, .. } => *autohide = next,
+            #[cfg(target_os = "macos")]
+            DockBackend::Real => {}
+        }
     }
 }
 
@@ -214,7 +227,7 @@ mod tests {
         assert_eq!(guard.test_snapshot(), (Some(false), true, vec![true]));
         let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&m3).unwrap()).unwrap();
         assert_eq!(parsed["saved_autohide"], false);
-        if let DockBackend::Simulated { autohide, .. } = &mut guard.inner.lock().unwrap().backend { *autohide = false; }
+        guard.test_set_autohide(false);
         guard.reconcile(true);
         guard.reconcile(false);
         assert!(!m3.exists() && guard.test_snapshot() == (None, false, vec![true, true, false]));
@@ -230,7 +243,7 @@ mod tests {
     fn failed_restore_preserves_marker_and_recovers_across_reengage_and_retry() {
         let (dir, marker, guard) = setup("retry", false, false, 0);
         guard.reconcile(true);
-        if let DockBackend::Simulated { fail_next_set_false, .. } = &mut guard.inner.lock().unwrap().backend { *fail_next_set_false = 1; }
+        guard.test_set_fail_next_set_false(1);
         guard.reconcile(false);
         assert!(marker.exists() && guard.has_pending_restore());
 

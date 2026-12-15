@@ -818,7 +818,12 @@ mod win32_wb {
 
             let mut rgba = vec![0u8; byte_len];
             let mut any_nonzero_alpha = false;
-            for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            for (src, dst) in bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
@@ -840,12 +845,17 @@ mod win32_wb {
                     DIB_RGB_COLORS,
                 );
                 if mask_rows > 0 {
-                    for (m, px) in mask_bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+                    for (m, px) in mask_bgra
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+                    {
                         let transparent = m[0] > 128 && m[1] > 128 && m[2] > 128;
                         px[3] = if transparent { 0 } else { 255 };
                     }
                 } else {
-                    for px in rgba.chunks_exact_mut(4) {
+                    for px in rgba.as_chunks_mut::<4>().0 {
                         px[3] = 255;
                     }
                 }

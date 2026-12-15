@@ -1274,18 +1274,20 @@ impl VirtualDisplayManager {
             #[cfg_attr(not(windows), allow(unused_mut))]
             let mut companions = self.find_companion_displays();
             #[cfg(windows)]
-            if companions.is_empty() && !self.fake_capture && win32_vdd::has_mtt_vdd_pipe() {
-                if win32_vdd::ensure_mtt_display_attached(desired_w, desired_h) {
-                    if let Some(ref marker) = self.companion_marker_path {
-                        write_companion_marker(marker);
-                    }
-                    for _ in 0..15 {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        let _ = self.capture.refresh_displays();
-                        companions = self.find_companion_displays();
-                        if !companions.is_empty() {
-                            break;
-                        }
+            if companions.is_empty()
+                && !self.fake_capture
+                && win32_vdd::has_mtt_vdd_pipe()
+                && win32_vdd::ensure_mtt_display_attached(desired_w, desired_h)
+            {
+                if let Some(ref marker) = self.companion_marker_path {
+                    write_companion_marker(marker);
+                }
+                for _ in 0..15 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let _ = self.capture.refresh_displays();
+                    companions = self.find_companion_displays();
+                    if !companions.is_empty() {
+                        break;
                     }
                 }
             }
@@ -2496,8 +2498,11 @@ mod win32_vdd {
             }
             let units_len = (cb as usize) / 2;
             let u16s: Vec<u16> = buf[..units_len * 2]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect();
             let s = utf16_nul_to_string(&u16s);
             (!s.is_empty()).then_some(s)
@@ -2771,8 +2776,6 @@ mod win32_vdd {
                 return None;
             }
 
-            let mut applied = false;
-
             // Tier 2A: Try exact 1:1 mode with DMDO_DEFAULT.
             let mut exact_dm = base_dm;
             exact_dm.dmPelsWidth = desired_w;
@@ -2784,10 +2787,9 @@ mod win32_vdd {
                 exact_dm.Anonymous1.Anonymous2.dmPosition.y = 0;
                 exact_dm.dmFields |= DM_POSITION;
             }
-            if apply_devmode_for_device(&wide, &exact_dm) {
-                applied = true;
-            } else {
+            if !apply_devmode_for_device(&wide, &exact_dm) {
                 let modes = enumerate_driver_modes(&wide);
+                let mut applied = false;
                 // Tier 2B: If swapped (desired_h, desired_w) exists in driver modes, apply with DMDO_90.
                 if desired_w != desired_h
                     && modes
