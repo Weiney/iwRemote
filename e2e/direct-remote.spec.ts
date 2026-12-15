@@ -787,6 +787,12 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
 
       await island.locator('button[aria-label="收起状态胶囊"]').click();
       await expect(island).toHaveClass(/iwr-island--collapsed/);
+      await expect
+        .poll(async () => {
+          const ib = await island.boundingBox();
+          return ib !== null && ib.x <= 16 && Math.round(ib.width) === 54 && Math.round(ib.height) === 54;
+        })
+        .toBe(true);
       const islandRadialBox = (await island.boundingBox())!;
       await page.mouse.move(islandRadialBox.x + islandRadialBox.width * 0.5, islandRadialBox.y + islandRadialBox.height * 0.5);
       await page.mouse.down();
@@ -819,6 +825,21 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
       await page.getByTestId("mobile-radial-hub-left").click();
       await expect(leftRadial).toBeHidden();
       await expect(snugBar).toBeVisible();
+      await expect(dockBar).not.toHaveClass(/iwr-dock-bar--radial-open/);
+      await expect
+        .poll(async () => {
+          const ib = await island.boundingBox();
+          const db = await dockBar.boundingBox();
+          return (
+            ib !== null &&
+            db !== null &&
+            db.x >= 393 - 70 &&
+            Math.round(db.width) === 54 &&
+            Math.round(db.height) === 54 &&
+            Math.abs(db.y - ib.y) <= 1
+          );
+        })
+        .toBe(true);
 
       const dockRadialBox = (await dockBar.boundingBox())!;
       await page.mouse.move(dockRadialBox.x + dockRadialBox.width * 0.5, dockRadialBox.y + dockRadialBox.height * 0.5);
