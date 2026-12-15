@@ -949,12 +949,14 @@ fn process_worker_request(
         }
         Ok(WorkerPipeRequest::WakeAndDismissCurtain) => {
             let wake_res = perform_win32_wake_on_current_thread();
-            if wake_res.is_ok() && !is_winlogon_input_desktop() && is_session_locked_or_secure_desktop()
+            if wake_res.is_ok()
+                && !is_winlogon_input_desktop()
+                && is_session_locked_or_secure_desktop()
+                && should_send_curtain_dismiss_space()
+                && win32_sync_thread_input_desktop()
             {
-                if should_send_curtain_dismiss_space() && win32_sync_thread_input_desktop() {
-                    input_backend.key("Space", true);
-                    input_backend.key("Space", false);
-                }
+                input_backend.key("Space", true);
+                input_backend.key("Space", false);
             }
             let reply = match wake_res {
                 Ok(()) => b"{\"ok\":true}\n".to_vec(),
