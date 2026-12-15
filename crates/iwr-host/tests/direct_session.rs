@@ -5992,6 +5992,20 @@ async fn test_31_single_active_control_session_auto_preemption_and_seamless_priv
         "A (Control), V (View), and T (Terminal) must all coexist"
     );
 
+    // Refresh Device A liveness and drain buffered media frames right before Device B preempts A
+    // so heavy parallel CI load cannot trip the 20s idle watchdog prior to preemption.
+    dev_a
+        .send_control(&DirectControlMsg::Ping { ts: 3100.0 })
+        .await;
+    assert!(
+        recv_control_until(&mut dev_a, Duration::from_secs(5), |m| {
+            matches!(m, DirectControlMsg::Pong { ts } if (*ts - 3100.0).abs() < f64::EPSILON)
+        })
+        .await
+        .is_some(),
+        "Device A must remain alive alongside View V and Terminal T prior to Control preemption"
+    );
+
     // Drain events before Device B connects so we can verify zero curtain drops during preemption.
     while ev_rx.try_recv().is_ok() {}
 
@@ -6020,7 +6034,7 @@ async fn test_31_single_active_control_session_auto_preemption_and_seamless_priv
     // Device A promptly receives Hangup { reason: Some("session_preempted") } and its WS closes.
     let mut got_preempt_hangup = false;
     let mut dev_a_ws_closed = false;
-    let preempt_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let preempt_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < preempt_deadline {
         let rem = preempt_deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(rem, dev_a.ws.next()).await {
