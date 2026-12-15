@@ -1250,7 +1250,7 @@ export function ViewerPage({
   useEffect(() => {
     const peer = session.peer;
     if (!peer || !isConnected || isClosed || !session.hostInfo || !canControl || !session.params) return;
-    if (remoteLocked) return;
+    if (lockOverlayBlocking) return;
     if (configuredPeerRef.current === peer) return;
     configuredPeerRef.current = peer;
 
@@ -1292,8 +1292,8 @@ export function ViewerPage({
     isClosed,
     isConnected,
     isMacSnugHost,
+    lockOverlayBlocking,
     measureOpts,
-    remoteLocked,
     session.activeDisplayId,
     session.displays,
     session.hostInfo,
