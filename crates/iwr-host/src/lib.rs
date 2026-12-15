@@ -26,6 +26,7 @@ pub mod text_focus;
 pub mod virtual_display;
 pub mod window_restore;
 pub mod workbench;
+pub(crate) mod ws_close;
 
 use std::io;
 use std::net::SocketAddr;

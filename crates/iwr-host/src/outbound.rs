@@ -64,6 +64,7 @@ impl AudioOutboundQueue {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.notify.notify_waiters();
     }
 
@@ -324,6 +325,7 @@ pub async fn run_ws_writer<S: Sink<Message, Error = WsError> + Unpin>(
                     }
                 }
                 OutboundItem::Ctrl(CtrlOutboundItem::Close) => {
+                    let _ = ws_sink.flush().await;
                     let _ = ws_sink.send(Message::Close(None)).await;
                     let _ = ws_sink.close().await;
                     closed = true;

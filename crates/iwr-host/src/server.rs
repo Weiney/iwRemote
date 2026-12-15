@@ -2304,7 +2304,12 @@ pub(crate) async fn handle_ws_connection<S>(
     drop(video_tx);
     drop(bulk_tx);
     drop(ctrl_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    crate::ws_close::finish_ws_writer_and_close_handshake(
+        writer_task,
+        &mut ws_stream,
+        state.subscribe_shutdown(),
+    )
+    .await;
 }
 
 enum AuthPhaseOutcome {
