@@ -524,10 +524,19 @@
   gap: 9px;
 }
 
+.iwr-shell--topbar .iwr-page.iwr-settings:where(:has(.iwr-settings__update)) {
+  padding: 8px 14px 6px;
+  gap: 7px;
+}
+
 .iwr-shell--topbar .iwr-settings__bento:not(.iwr-settings__bento--single) {
   flex: 0 0 auto;
   min-height: clamp(228px, calc(100dvh - 152px), 420px);
   gap: 10px;
+}
+
+.iwr-shell--topbar :where(.iwr-page.iwr-settings:has(.iwr-settings__update)) .iwr-settings__bento:not(.iwr-settings__bento--single) {
+  min-height: clamp(212px, calc(100dvh - 198px), 400px);
 }
 
 .iwr-shell.iwr-shell--topbar .iwr-settings__card-title {
@@ -546,6 +555,30 @@
 .iwr-shell.iwr-shell--topbar .iwr-settings__core .iwr-setting__inline-group {
   flex-wrap: nowrap;
   gap: 5px;
+}
+
+.iwr-shell.iwr-shell--topbar .iwr-settings__custom-rows .iwr-setting {
+  min-height: 26px;
+  padding: 2px 0;
+}
+
+.iwr-shell.iwr-shell--topbar .iwr-settings__custom-rows .iwr-input--number {
+  height: 26px;
+}
+
+.iwr-shell.iwr-shell--topbar .iwr-settings__update {
+  padding: 5px 12px;
+  flex-shrink: 0;
+}
+
+.iwr-shell.iwr-shell--topbar .iwr-settings__update .iwr-setting {
+  min-height: 30px;
+  padding: 1px 0;
+}
+
+.iwr-shell.iwr-shell--topbar .iwr-settings__update .iwr-btn--small {
+  height: 26px;
+  padding: 0 9px;
 }
 
 .iwr-shell.iwr-shell--topbar .iwr-settings__advanced {
@@ -4472,6 +4505,10 @@
   .iwr-page.iwr-settings {
     padding: 10px 12px 11px;
     gap: 9px;
+  }
+
+  .iwr-shell--topbar .iwr-page.iwr-settings:where(:has(.iwr-settings__update)) {
+    padding-inline: 12px;
   }
 
   .iwr-bento-grid {

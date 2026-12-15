@@ -185,7 +185,7 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
       await expect(drawer).toContainText("host-report.bin", { timeout: 10_000 });
 
       const fcPromise1 = page.waitForEvent("filechooser");
-      await drawer.getByRole("button", { name: "选择文件" }).click();
+      await drawer.getByRole("button", { name: "选择文件", exact: true }).click();
       const fc1 = await fcPromise1;
       await fc1.setFiles(uploadFile1);
 
@@ -199,7 +199,7 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
 
       // Second upload with same filename -> must save as payload (1).bin without overwriting payload.bin
       const fcPromise2 = page.waitForEvent("filechooser");
-      await drawer.getByRole("button", { name: "选择文件" }).click();
+      await drawer.getByRole("button", { name: "选择文件", exact: true }).click();
       const fc2 = await fcPromise2;
       await fc2.setFiles(uploadFile2);
 
@@ -425,7 +425,7 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
 
       const portraitDims = await readCanvasDiagnostics(page);
       expect(portraitDims.width).toBe(1080);
-      expect(portraitDims.height).toBe(1842);
+      expect(portraitDims.height).toBe(2028);
 
       // Verify bottom Dynamic Island + Quick Dock Bar mutual-occlusion & symmetric edge-pebble morph
       const dockBar = page.getByTestId("mobile-dock-bar");
@@ -511,7 +511,7 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
       await page.waitForTimeout(350);
       const lockedPortrait = await readCanvasDiagnostics(page);
       expect(lockedPortrait.width).toBe(1080);
-      expect(lockedPortrait.height).toBe(1842);
+      expect(lockedPortrait.height).toBe(2028);
       expect(lockedPortrait.width).toBeLessThan(lockedPortrait.height);
       expect(lockedPortrait.nonZeroSamples).toBeGreaterThan(10);
 
@@ -523,7 +523,7 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
       await expect
         .poll(async () => {
           const d = await readCanvasDiagnostics(page);
-          return d.width === 1080 && d.height === 1842 && d.width < d.height;
+          return d.width === 1080 && d.height === 2028 && d.width < d.height;
         })
         .toBe(true);
 
@@ -858,7 +858,7 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
       await page.getByTestId("snug-bar-handle").click();
       const wbSheet = page.locator(".iwr-workbench-sheet");
       await expect(wbSheet).toBeVisible();
-      await expect(wbSheet.getByTestId("workbench-res-chip")).toContainText("1080×1842");
+      await expect(wbSheet.getByTestId("workbench-res-chip")).toContainText("1080×2028");
       await wbSheet.getByTestId("workbench-tab-apps").click();
       await expect(wbSheet.getByTestId("workbench-app-grid")).toBeVisible();
       await wbSheet.getByTestId("workbench-tab-running").click();

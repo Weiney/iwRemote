@@ -248,6 +248,31 @@ describe("virtualDisplay mobile viewport snapping & steady-state gate", () => {
     });
   });
 
+  it("matches pre-mount mobile web browser (isMobileApp: false, isTouchMobile: true) to settled 393x738 safe-virtual stage (1080x2028)", () => {
+    Object.defineProperty(window, "screen", {
+      configurable: true,
+      value: { width: 393, height: 852 },
+    });
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 393 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 852 });
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, writable: true, value: 2 });
+
+    const preMountBrowserStage = mockStage(393, 852);
+    expect(
+      resolveVirtualDisplaySpec("auto", preMountBrowserStage, {
+        isMobileApp: false,
+        isTouchMobile: true,
+        isMacSnugHost: false,
+      }),
+    ).toEqual({
+      preset: "auto",
+      clarity: "readable",
+      width: 1080,
+      height: 2028,
+      scaleFactor: 2,
+    });
+  });
+
   it("shouldEmitViewportUpdate suppresses status-bar, safe-area, keyboard, and browser-bar jitter while passing orientation flips, DPI changes, and Split View", () => {
     const base = { width: 393, height: 852, scaleFactor: 3 };
 

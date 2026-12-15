@@ -165,6 +165,7 @@ export function ViewerPage({
   const isPhone = adapter.kind === "mobile" && !isIPadDevice();
   const isIosPhone = isPhone && adapter.platform === "ios";
   const isMobileApp = adapter.kind === "mobile";
+  const isNativeMobileApp = isMobileApp && adapter.platform !== "web" && !adapter.isBrowser;
   const isCoarseMobileWeb =
     adapter.kind === "web" &&
     (isPhone || (typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches)));
@@ -560,14 +561,14 @@ export function ViewerPage({
   // When pooled inside MobileSessionManager (onCollapseToHome present), MobileSessionManager owns fullscreen transitions centrally.
   useEffect(() => {
     if (onCollapseToHome) return;
-    if (adapter.kind !== "mobile" || adapter.platform === "web" || adapter.isBrowser) return;
+    if (!isNativeMobileApp) return;
     if (!isActiveForeground) return;
     setFullscreen(true);
     void adapter.setFullscreen(true).catch(() => {});
     return () => {
       void adapter.setFullscreen(false).catch(() => {});
     };
-  }, [adapter, isActiveForeground, onCollapseToHome]);
+  }, [adapter, isActiveForeground, isNativeMobileApp, onCollapseToHome]);
 
   const isConnected = session.peerState === "connected" || session.peerState === "reconnecting";
   const kbViewport = useKeyboardViewportState(isTouchMobile && isActiveForeground, viewerRootRef);
@@ -660,14 +661,14 @@ export function ViewerPage({
   const phonePreferLandscape = isPhone ? isLandscape : undefined;
   const measureOpts = useMemo<MeasureViewportOptions>(
     () => ({
-      isMobileApp,
+      isMobileApp: isNativeMobileApp,
       isTouchMobile,
       preferLandscape: phonePreferLandscape,
       clarity: virtualDisplayClarity,
       isMacSnugHost,
       customSize: customVirtualSize,
     }),
-    [customVirtualSize, isMacSnugHost, isMobileApp, isTouchMobile, phonePreferLandscape, virtualDisplayClarity],
+    [customVirtualSize, isMacSnugHost, isNativeMobileApp, isTouchMobile, phonePreferLandscape, virtualDisplayClarity],
   );
   const permissions = session.hostInfo?.permissions;
   const canControl = isConnected && session.params?.mode === "control" && (permissions?.control ?? true);
