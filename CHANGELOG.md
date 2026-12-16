@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Cross-Platform CI & Rust 1.100 Toolchain Compatibility**:
   - Resolved Windows, Linux, and macOS `cargo clippy --all-targets -- -D warnings` diagnostics across `iwr-capture`, `iwr-lan`, and `iwr-host`, including Windows DXGI BGRA dead-code scoping, Linux MAC candidate ranking structs (`LinuxMacCandidate` / `LinuxMacCandidateRank`), non-macOS `DockBackend` pattern matching, and fixed-size `as_chunks` / `as_chunks_mut` slice conversions.
   - Optimized `[profile.dev.package]` levels for cryptographic (`pbkdf2`, `sha2`, `hmac`, `chacha20poly1305`, `x25519-dalek`, `ed25519-dalek`) and image/frame crates (`image`, `iwr-protocol`, `iwr-capture`) so parallel workspace test suites avoid 100k-round PBKDF2 CPU starvation under debug builds.
+  - Migrated GitHub Actions macOS CI and Release jobs (`macos-check`, `build-macos`, `build-ios`) to `macos-15-intel` runners to avoid hosted `macos-15` arm64 runner queue starvation while preserving dual-architecture (`aarch64-apple-darwin` + `x86_64-apple-darwin`) and iOS IPA builds.
 - **WebSocket Preemption & Graceful Close Drain**:
   - Added RFC 6455 close-handshake draining (`ws_close::graceful_close_ws`) in `iwr-host` outbound session teardown so preempted controllers deterministically receive encrypted `Hangup { reason: Some("session_preempted") }` frames before TCP socket closure under heavy concurrent load.
 - **Desktop & Mobile/iPadOS UI Polish**:
