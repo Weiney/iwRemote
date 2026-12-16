@@ -9,7 +9,7 @@
 *Zero central accounts, hardware-accelerated H.264, adaptive virtual displays & embedded PTY terminal*
 
 <p>
-  <a href="https://github.com/Weiney/iwRemote/releases"><img src="https://img.shields.io/badge/release-v3.1.1-059669?style=flat-square" alt="Release v3.1.1" /></a>
+  <a href="https://github.com/Weiney/iwRemote/releases"><img src="https://img.shields.io/badge/release-v3.1.2-059669?style=flat-square" alt="Release v3.1.2" /></a>
   <a href="https://github.com/Weiney/iwRemote/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Weiney/iwRemote/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="License MIT" /></a>
   <a href="#architecture--documentation"><img src="https://img.shields.io/badge/Engine-Rust%20%2B%20TypeScript-18181b?style=flat-square" alt="Engine Rust + TypeScript" /></a>
@@ -103,7 +103,7 @@
 
 All official release packages and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/Weiney/iwRemote/releases):
 
-| Platform | Role | Artifacts (`v3.1.1`) | Size | Core Capabilities |
+| Platform | Role | Artifacts (`v3.1.2`) | Size | Core Capabilities |
 |---|---|---|---|---|
 | **Windows x64** | Host + Controller | `iwRemote-windows-x64.exe` / `-portable.zip` | ~14 MB / ~5.5 MB | WebView2, Parsec VDD 3-tier virtual display, `iwRemoteService` Winlogon unlock, `Windows Hello` / `DPAPI` |
 | **macOS** (`arm64` / `x64`) | Host + Controller | `iwRemote-macos-{arm64,x64}.dmg` / `.app.zip` | ~12 MB / ~5.7 MB | VideoToolbox H.264, `zephyr4123/snug` companion, `NSWindowSharingNone` curtain, `Touch ID` vault |

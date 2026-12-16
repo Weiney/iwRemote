@@ -52,7 +52,7 @@ export function readMobileAppVersion() {
       return parsed.version.trim();
     }
   }
-  return "3.1.1";
+  return "3.1.2";
 }
 
 /** @param {string} xml @returns {string} */

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import capacitorConfig from "../capacitor.config";
+import mobilePkg from "../package.json";
 import {
   IWR_AUDIO_PLUGIN_SWIFT,
   IWR_BRIDGE_VC_SWIFT,
@@ -577,7 +578,8 @@ describe("injectIosLanPlugin", () => {
       expect(pbx).not.toContain("IwrQrPlugin.swift");
       expect(pbx).not.toContain("IwrBridgeViewController.swift");
       expect(pbx).not.toContain("MARKETING_VERSION = 1.0;");
-      expect(pbx.match(/MARKETING_VERSION = 3\.1\.1;/g)).toHaveLength(2);
+      const escapedVersion = mobilePkg.version.replaceAll(".", "\\.");
+      expect(pbx.match(new RegExp(`MARKETING_VERSION = ${escapedVersion};`, "g"))).toHaveLength(2);
 
       const assertRgbPng = (filePath: string, expectedSize: number) => {
         const png = readFileSync(filePath);
