@@ -248,6 +248,68 @@ describe("virtualDisplay mobile viewport snapping & steady-state gate", () => {
     });
   });
 
+  it("matches pre-mount mobile web browser (isMobileApp: false, isTouchMobile: true) to settled 393x738 safe-virtual stage (1080x2028)", () => {
+    Object.defineProperty(window, "screen", {
+      configurable: true,
+      value: { width: 393, height: 852 },
+    });
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 393 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 852 });
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, writable: true, value: 2 });
+
+    const preMountBrowserStage = mockStage(393, 852);
+    expect(
+      resolveVirtualDisplaySpec("auto", preMountBrowserStage, {
+        isMobileApp: false,
+        isTouchMobile: true,
+        isMacSnugHost: false,
+      }),
+    ).toEqual({
+      preset: "auto",
+      clarity: "readable",
+      width: 1080,
+      height: 2028,
+      scaleFactor: 2,
+    });
+
+    // When a portrait-locked phone browser rotates to 852x393, .iwr-stage--safe-virtual has top=8px, bottom=106px
+    // (rect = 852x279). Restoring applied safe insets before swapping prevents double-subtracting (2492) and stays 1080x2028.
+    const rotatedSafeStage = document.createElement("div");
+    rotatedSafeStage.className = "iwr-stage iwr-stage--fit iwr-stage--safe-virtual";
+    rotatedSafeStage.style.top = "8px";
+    rotatedSafeStage.style.bottom = "106px";
+    rotatedSafeStage.style.left = "0px";
+    rotatedSafeStage.style.right = "0px";
+    rotatedSafeStage.getBoundingClientRect = () => ({
+      x: 0,
+      y: 8,
+      left: 0,
+      top: 8,
+      right: 852,
+      bottom: 287,
+      width: 852,
+      height: 279,
+      toJSON: () => ({}),
+    });
+    document.body.appendChild(rotatedSafeStage);
+    try {
+      expect(
+        measureVirtualDisplayPhysical(rotatedSafeStage, {
+          isMobileApp: false,
+          isTouchMobile: true,
+          preferLandscape: false,
+          isMacSnugHost: false,
+        }),
+      ).toEqual({
+        width: 1080,
+        height: 2028,
+        scaleFactor: 2,
+      });
+    } finally {
+      rotatedSafeStage.remove();
+    }
+  });
+
   it("shouldEmitViewportUpdate suppresses status-bar, safe-area, keyboard, and browser-bar jitter while passing orientation flips, DPI changes, and Split View", () => {
     const base = { width: 393, height: 852, scaleFactor: 3 };
 

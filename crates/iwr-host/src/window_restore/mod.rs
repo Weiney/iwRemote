@@ -492,11 +492,8 @@ impl WindowRestoreManager {
     }
 
     pub fn schedule_compositor_heal(&self) {
-        if self.is_fake() {
-            return;
-        }
         #[cfg(target_os = "macos")]
-        {
+        if !self.is_fake() {
             macos::ensure_display_compositor_healer_started();
             macos::schedule_compositor_heal();
         }

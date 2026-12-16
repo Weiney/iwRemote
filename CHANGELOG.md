@@ -5,6 +5,20 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.2] - 2026-12-16
+
+### Fixed
+
+- **Cross-Platform CI & Rust 1.100 Toolchain Compatibility**:
+  - Resolved Windows, Linux, and macOS `cargo clippy --all-targets -- -D warnings` diagnostics across `iwr-capture`, `iwr-lan`, and `iwr-host`, including Windows DXGI BGRA dead-code scoping, Linux MAC candidate ranking structs (`LinuxMacCandidate` / `LinuxMacCandidateRank`), non-macOS `DockBackend` pattern matching, and fixed-size `as_chunks` / `as_chunks_mut` slice conversions.
+  - Optimized `[profile.dev.package]` levels for cryptographic (`pbkdf2`, `sha2`, `hmac`, `chacha20poly1305`, `x25519-dalek`, `ed25519-dalek`) and image/frame crates (`image`, `iwr-protocol`, `iwr-capture`) so parallel workspace test suites avoid 100k-round PBKDF2 CPU starvation under debug builds.
+  - Migrated GitHub Actions macOS CI and Release jobs (`macos-check`, `build-macos`, `build-ios`) to `macos-15-intel` runners to avoid hosted `macos-15` arm64 runner queue starvation while preserving dual-architecture (`aarch64-apple-darwin` + `x86_64-apple-darwin`) and iOS IPA builds.
+- **WebSocket Preemption & Graceful Close Drain**:
+  - Added RFC 6455 close-handshake draining (`ws_close::graceful_close_ws`) in `iwr-host` outbound session teardown so preempted controllers deterministically receive encrypted `Hangup { reason: Some("session_preempted") }` frames before TCP socket closure under heavy concurrent load.
+- **Desktop & Mobile/iPadOS UI Polish**:
+  - Tightened compact desktop `--topbar` Settings layout (`.iwr-settings__update` inline header row and zero-overflow grid spacing) to maintain zero vertical scroll at `700×460` minimum window dimensions.
+  - Scoped iPadOS landscape safe-virtual stage sizing to native Capacitor shells (`!adapter.isBrowser`), restored applied safe-area insets during raw viewport measurement, deferred `virtual_display` creation while the remote lock-screen overlay is blocking, and improved `FileDrawer` exact accessible-label matching.
+
 ## [3.1.1] - 2026-12-14
 
 Initial open-source release of **iwRemote**.
@@ -34,4 +48,5 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.2]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.2
 [3.1.1]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.1

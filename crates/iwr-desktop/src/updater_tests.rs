@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use crate::ipc::{IpcRouter, IpcRouterConfig};
 use crate::updater::{
     backup_path_for, check_for_updates_with_config, cleanup_stale_update_backups_for,
-    fetch_bytes, install_staged_update_to, install_update_with_config, macos_app_bundle_from_exe,
+    fetch_bytes, install_update_with_config, macos_app_bundle_from_exe,
     parse_sha256_sums, select_platform_asset, stage_dir_for_version, validate_update_url,
     verify_ed25519_detached, GithubAsset, InstallRequest, PlatformAssetTarget, SemVer,
     TransportPolicy, UpdaterConfig, MAX_JSON_BYTES,
@@ -524,6 +524,7 @@ async fn ed25519_verification_and_sha256_mismatch_rejection_and_atomic_install()
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_app_zip_verifies_codesign_and_atomically_swaps_bundle() {
+    use crate::updater::install_staged_update_to;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 

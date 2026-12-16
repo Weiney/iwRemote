@@ -111,6 +111,7 @@ fn decode_pixel_rgba(pixel: &[u8], format: SourcePixelFormat) -> [u8; 4] {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) fn copy_bgra_strided_to_rgba(
     src: &[u8],
     src_stride: usize,

@@ -439,9 +439,11 @@ export function useViewerSession(sessionId: string): ViewerSession {
       }
       liveRef.current?.peer.close("user_hangup");
       const pinnedFp = verifiedFpRef.current ?? params.expectedFingerprint;
+      const isNativeMobileApp =
+        adapter.kind === "mobile" && adapter.platform !== "web" && !adapter.isBrowser;
       const initialViewport =
         params.mode === "control" || params.mode === "view"
-          ? measureStageViewport(null, { isMobileApp: adapter.kind === "mobile" })
+          ? measureStageViewport(null, { isMobileApp: isNativeMobileApp })
           : undefined;
       peer = factory(
         buildControllerPeerOptions({
@@ -753,9 +755,11 @@ export function useViewerSession(sessionId: string): ViewerSession {
           activePeerRef.current.close("user_hangup");
         }
         const pinnedFp = verifiedFpRef.current ?? params.expectedFingerprint;
+        const isNativeMobileApp =
+          adapter.kind === "mobile" && adapter.platform !== "web" && !adapter.isBrowser;
         const initialViewport =
           params.mode === "control" || params.mode === "view"
-            ? measureStageViewport(null, { isMobileApp: adapter.kind === "mobile" })
+            ? measureStageViewport(null, { isMobileApp: isNativeMobileApp })
             : undefined;
         const attemptPeer = factory(
           buildControllerPeerOptions({

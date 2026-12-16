@@ -9,7 +9,7 @@
 *Serverless-First, End-to-End Encrypted Direct P2P Remote Desktop, Adaptive Virtual Display & PTY Terminal Suite*
 
 <p>
-  <a href="https://github.com/Weiney/iwRemote/releases"><img src="https://img.shields.io/badge/release-v3.1.1-059669?style=flat-square" alt="Release v3.1.1" /></a>
+  <a href="https://github.com/Weiney/iwRemote/releases"><img src="https://img.shields.io/badge/release-v3.1.2-059669?style=flat-square" alt="Release v3.1.2" /></a>
   <a href="https://github.com/Weiney/iwRemote/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Weiney/iwRemote/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="License MIT" /></a>
   <a href="#架构与文档"><img src="https://img.shields.io/badge/Engine-Rust%20%2B%20TypeScript-18181b?style=flat-square" alt="Engine Rust + TypeScript" /></a>
@@ -103,7 +103,7 @@
 
 所有正式发行包与 `SHA256SUMS.txt` 均发布于 [GitHub Releases](https://github.com/Weiney/iwRemote/releases)：
 
-| 平台 | 角色 | 产物 (`v3.1.1`) | 体积 | 核心系统能力 |
+| 平台 | 角色 | 产物 (`v3.1.2`) | 体积 | 核心系统能力 |
 |---|---|---|---|---|
 | **Windows x64** | 被控 + 主控 | `iwRemote-windows-x64.exe` / `-portable.zip` | ~14 MB / ~5.5 MB | WebView2、Parsec VDD 3 级虚拟屏、`iwRemoteService` Winlogon 解锁、`Windows Hello` / `DPAPI` |
 | **macOS** (`arm64` / `x64`) | 被控 + 主控 | `iwRemote-macos-{arm64,x64}.dmg` / `.app.zip` | ~12 MB / ~5.7 MB | VideoToolbox H.264、`zephyr4123/snug` 协同、`NSWindowSharingNone` 防窥、`Touch ID` 凭证库 |

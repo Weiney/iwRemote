@@ -294,10 +294,7 @@ mod os {
                         while guard.until.is_none() {
                             guard = bg.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
-                        loop {
-                            let Some(deadline) = guard.until else {
-                                break;
-                            };
+                        while let Some(deadline) = guard.until {
                             let now = Instant::now();
                             if now >= deadline {
                                 guard.until = None;

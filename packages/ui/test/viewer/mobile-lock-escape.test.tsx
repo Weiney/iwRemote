@@ -144,6 +144,35 @@ describe("Mobile Viewer escape hatch & lock-screen keyboard isolation", () => {
     expect(peer.virtualDisplayRequests[0]).toMatchObject({ action: "ensure", preset: "auto" });
   });
 
+  it("unblocks deferred initial configureVirtualDisplay when the user minimizes the lock card to pill mode", async () => {
+    const adapter = createMockAdapter({ kind: "mobile", platform: "ios", canHost: false });
+    const { factory, peers } = createFakePeerFactory();
+    await adapter.openViewer(makeParams({ virtualDisplay: "auto" }));
+    render(
+      <AdapterContext.Provider value={adapter}>
+        <PeerFactoryContext.Provider value={factory}>
+          <ViewerPage sessionId="s-esc" />
+        </PeerFactoryContext.Provider>
+      </AdapterContext.Provider>,
+    );
+    await waitFor(() => expect(peers.length).toBeGreaterThan(0));
+    const peer = peers[0];
+    if (!peer) throw new Error("Expected peer");
+
+    act(() => {
+      peer.emit("screen-lock-changed", { locked: true, canUnlock: true, remainingAttempts: 5 });
+      peer.connect();
+    });
+    expect(peer.virtualDisplayRequests).toHaveLength(0);
+
+    const minBtn = document.querySelector(".iwr-lock-card__min");
+    if (!(minBtn instanceof HTMLElement)) throw new Error("Expected .iwr-lock-card__min");
+    fireEvent.click(minBtn);
+    await waitFor(() => expect(screen.getByTestId("remote-lock-pill")).toBeInTheDocument());
+    await waitFor(() => expect(peer.virtualDisplayRequests).toHaveLength(1));
+    expect(peer.virtualDisplayRequests[0]).toMatchObject({ action: "ensure", preset: "auto" });
+  });
+
   it("renders viewer-reconnecting-disconnect in reconnecting state and disconnects immediately on tap", async () => {
     const { adapter, peer, peers } = await renderConnected();
     vi.useFakeTimers();

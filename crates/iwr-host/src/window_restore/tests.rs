@@ -451,6 +451,9 @@ fn observe_physical_windows_preserves_original_desktop_size_without_overwriting(
         assert_eq!(entries[1].hwnd, 202);
         assert_eq!(entries[1].rc_normal.width, 900);
     }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = &mgr;
 }
 
 #[test]

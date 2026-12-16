@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use iwr_capture::{
-    h264_bitrate_kbps_for_settings, render_synthetic_rgba, H264StreamEncoder, RawRgbaFrame,
+    h264_bitrate_kbps_for_settings, render_synthetic_rgba, H264StreamEncoder,
 };
 use iwr_protocol::{
     decode_h264_video_payload, scan_annex_b_nal_types, CodecPreference, QualityPreset,
@@ -78,6 +78,7 @@ fn software_ipcm_h264_encodes_valid_annex_b_idr_deltas_unchanged_skips_and_resiz
 #[cfg(target_os = "macos")]
 mod macos_vt_tests {
     use super::*;
+    use iwr_capture::RawRgbaFrame;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::{Arc, Mutex};

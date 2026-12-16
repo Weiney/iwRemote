@@ -192,7 +192,7 @@ export function SoftwareUpdateSection(props: { readonly mobile?: boolean }) {
 
   return (
     <section
-      className="iwr-card iwr-settings__section"
+      className="iwr-card iwr-settings__section iwr-settings__update"
       aria-label={t("app.settings.update.title")}
       data-testid="software-update-section"
     >
