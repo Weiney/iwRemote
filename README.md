@@ -4,9 +4,9 @@
 
 # iwRemote
 
-**零中心服务端 · 端到端加密 · 跨平台 P2P 远程桌面与自适应虚拟屏套件**
+**零中心服务端 · 端到端加密 · 让手机与平板像原生 App 一样操控电脑的跨平台 P2P 远程桌面**
 
-*Serverless-First, End-to-End Encrypted Direct P2P Remote Desktop, Adaptive Virtual Display & PTY Terminal Suite*
+*Serverless-First, End-to-End Encrypted Direct P2P Remote Desktop — Mobile-Native Desktop UX (macOS Snug & Built-In Windows) & PTY Terminal*
 
 <p>
   <a href="https://github.com/Weiney/iwRemote/releases"><img src="https://img.shields.io/badge/release-v3.1.2-059669?style=flat-square" alt="Release v3.1.2" /></a>
@@ -23,6 +23,7 @@
 
 <p>
   <a href="#功能演示">功能演示</a> &nbsp;·&nbsp;
+  <a href="#移动端适配与-snug-体验">移动端适配 (Snug)</a> &nbsp;·&nbsp;
   <a href="#核心特性">核心特性</a> &nbsp;·&nbsp;
   <a href="#下载与平台支持">下载安装</a> &nbsp;·&nbsp;
   <a href="#快速上手">快速上手</a> &nbsp;·&nbsp;
@@ -31,7 +32,7 @@
 
 </div>
 
-**iwRemote** 基于原生 **Rust 多 Crate 引擎**（`tao` + `wry` OS WebView）与 **TypeScript / React 19 / Capacitor 7** 构建，彻底省去中心账号墙与云端信令服务，让连接路径、临时口令与端到端密钥始终掌握在你的设备本地。
+**iwRemote** 基于原生 **Rust 多 Crate 引擎**（`tao` + `wry` OS WebView）与 **TypeScript / React 19 / Capacitor 7** 构建，彻底省去中心账号墙与云端信令服务，让连接路径、临时口令与端到端密钥始终掌握在你的设备本地。针对**「手机 / 平板远控电脑时桌面界面水土不服」**的痛点，**iwRemote 在 macOS 上原生无缝适配 [`snug`](https://github.com/zephyr4123/snug)，并在 Windows 被控端直接内置了同款「类 Snug」移动端界面与交互适配体验**——告别横屏黑边、满屏小字与搓虚拟鼠标，让电脑软件在手机与平板上获得如原生 App 般的单页铺满、应用面板秒切与直觉触屏体验。
 
 ## 功能演示
 
@@ -50,7 +51,35 @@
   </tr>
   <tr>
     <td align="center"><sub>Paper Stone 首页与 <code>iwr://</code> 二维码 · WoL 设备管理 · 日光桌面直连 · 实时遥测 HUD · 文件传输与 PTY 终端</sub></td>
-    <td align="center"><sub><code>iwr://</code> 深链直连 · <code>1080×1842</code> 竖屏虚拟屏 · 双胶囊与 5 球轮盘 · 窗口工作台 · 中文直传条</sub></td>
+    <td align="center"><sub><code>iwr://</code> 深链直连 · 桌面软件单页自适应铺满 · 应用控制台秒切 · 双胶囊与 5 球轮盘 · 中文直传条</sub></td>
+  </tr>
+</table>
+
+## 移动端适配与 Snug 体验
+
+> **为什么手机远控电脑总是「连得上，却用着难受」？**
+> 传统远控只是把为大横屏与鼠标设计的桌面原样缩小投到手机上——上下大块黑边、多窗口层层叠叠、文字细小点不准、单指一滑就误拖窗口或误选文字，切个软件还得去缩成蚂蚁大的任务栏里点。
+> **[`zephyr4123/snug`](https://github.com/zephyr4123/snug)**（可通过 `brew install --cask snug` 安装）是 macOS 社区广受欢迎的开源远控界面与触控适配工具，核心就是**解决移动端操控桌面端的页面不适配问题**——把杂乱的桌面重塑为**贴合手机/平板比例的单应用全屏页面**、放大可读字号，并配上类似手机主屏的 **App 资源库**与直觉**触屏滚动/点按手势**，在手机上用 Claude Code、Cursor、终端或浏览器就像刷原生手机 App 一样顺手。**iwRemote 不仅在 macOS 上开箱即用适配 Snug，还在 Windows 上直接内置了这套移动端适配体验。**
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>🍎 macOS · 原生无缝适配 Snug（开箱即连）</b><br/>
+      <sub>
+        • <b>免折腾即连即用</b>：被控 Mac 安装 <a href="https://github.com/zephyr4123/snug">Snug</a> 后，iwRemote 连入及旋转手机时自动同步屏幕尺寸并进入适配视图，无需像其他远控那样手动翻找屏幕编号、切换绝对鼠标或收起虚拟光标（技术细节见 <a href="docs/snug-macos-integration.md">macOS Snug 集成文档</a>）。<br/>
+        • <b>单应用贴合屏幕 + 原生触屏手势</b>：所选电脑软件自动按手机竖屏或 iPad 比例清晰铺满；移动端自动启用 <b>1:1 触屏直触</b>，点按、滑动滚屏与长按右键完全贴合手机操作直觉。<br/>
+        • <b>断开即恢复原桌面</b>：远控期间不打乱 Mac 原有窗口布局，挂断后自动还原如初。
+      </sub>
+    </td>
+    <td width="50%" valign="top">
+      <b>🪟 Windows · 内置「类 Snug」移动端界面适配（免装额外伴侣）</b><br/>
+      <sub>
+        <i>Snug 官方仅支持 macOS；iwRemote 在 Windows 被控端直接原生内置了同款移动端界面与交互重塑方案：</i><br/>
+        • <b>桌面窗口变「手机全屏页」</b>：自动按手机竖屏或平板比例重排画面、提供<b>「舒适字号 / 原生超清」</b>两档清晰度并收起任务栏干扰，彻底告别横屏黑边、小字眯眼与多窗口遮挡（支持任意带最小宽度的桌面软件完整等比呈现）。<br/>
+        • <b>手机式「应用控制台」秒开秒切</b>：连入即呈现清晰的<b>运行中窗口与全部应用图标面板</b>，支持常用置顶与<b>拼音首字母搜索</b>（如输 <code>wx</code> / <code>zd</code> 秒开电脑软件），点选即单应用铺满全屏，底部轻划即可左右切换软件，无需再去眯眼点 Windows 开始菜单和任务栏。<br/>
+        • <b>顺手触屏输入 + 挂断无痕归位</b>：配合单指惯性滚屏 / 1:1 直触手势与零黑边中文输入条，单手即可顺畅写代码、看文档、回消息；使用全程不影响电脑主屏排布，断开后所有窗口自动归回原位。
+      </sub>
+    </td>
   </tr>
 </table>
 
@@ -69,8 +98,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <b>硬件 H.264 与自适应虚拟屏</b><br/>
-      <sub>VideoToolbox H.264 + WebCodecs 硬解（自适应 JPEG/PNG 静帧补全），协同 Windows 3 级 Parsec VDD、macOS <a href="https://github.com/zephyr4123/snug"><code>snug</code></a> 窗口还原与 Linux Wayland/X11。</sub>
+      <b>移动端界面适配（Snug 生态 &amp; Windows 内置）</b><br/>
+      <sub>针对手机/平板远控痛点，实现单应用贴合屏幕铺满、舒适字号、手机式应用控制台拼音秒搜与底部快切、直觉触屏手势及断开窗口自动归位；协同 VideoToolbox H.264 + WebCodecs 硬解与 Linux Wayland/X11。</sub>
     </td>
     <td width="50%" valign="top">
       <b>零暴露锁屏与系统防窥遮罩</b><br/>
@@ -90,7 +119,7 @@
   <tr>
     <td width="50%" valign="top">
       <b>开发者工作台与流式传输</b><br/>
-      <sub>多标签 PTY 终端（内置离线 <code>Symbols Nerd Font Mono</code>）、双向 PNG 剪贴板、文件夹递归上传、流式 STORE ZIP 下载、窗口工作台与无损截图。</sub>
+      <sub>多标签 PTY 终端（内置离线 <code>Symbols Nerd Font Mono</code>）、双向 PNG 剪贴板、文件夹递归上传、流式 STORE ZIP 下载、窗口工作台（单应用铺满与快切）与无损截图。</sub>
     </td>
     <td width="50%" valign="top">
       <b>轻量单文件与 Ed25519 自更新</b><br/>
@@ -105,7 +134,7 @@
 
 | 平台 | 角色 | 产物 (`v3.1.2`) | 体积 | 核心系统能力 |
 |---|---|---|---|---|
-| **Windows x64** | 被控 + 主控 | `iwRemote-windows-x64.exe` / `-portable.zip` | ~14 MB / ~5.5 MB | WebView2、Parsec VDD 3 级虚拟屏、`iwRemoteService` Winlogon 解锁、`Windows Hello` / `DPAPI` |
+| **Windows x64** | 被控 + 主控 | `iwRemote-windows-x64.exe` / `-portable.zip` | ~14 MB / ~5.5 MB | WebView2、内置类 Snug 移动端界面适配与应用控制台、`iwRemoteService` Winlogon 解锁、`Windows Hello` / `DPAPI` |
 | **macOS** (`arm64` / `x64`) | 被控 + 主控 | `iwRemote-macos-{arm64,x64}.dmg` / `.app.zip` | ~12 MB / ~5.7 MB | VideoToolbox H.264、`zephyr4123/snug` 协同、`NSWindowSharingNone` 防窥、`Touch ID` 凭证库 |
 | **Linux x64** | 被控 + 主控 | `iwRemote-linux-x64.deb` / `.tar.gz` | ~12 MB | Wayland & X11（XRandR）采集、`uinput` / XTest 输入、PipeWire 音频、`loginctl` 锁屏 |
 | **iOS / iPadOS** | 主控端 | `iwRemote-ios-unsigned.ipa` | ~2.3 MB | 原生全屏、妙控键盘间接滚动、Apple Pencil 压感/倾角、`Face ID` / Keychain 凭证库 |

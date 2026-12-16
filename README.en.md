@@ -4,9 +4,9 @@
 
 # iwRemote
 
-**Serverless-First · End-to-End Encrypted · Cross-Platform P2P Remote Desktop & Virtual Display Suite**
+**Serverless-First · End-to-End Encrypted · Cross-Platform P2P Remote Desktop with Mobile-Native UX**
 
-*Zero central accounts, hardware-accelerated H.264, adaptive virtual displays & embedded PTY terminal*
+*Zero central accounts, Snug-class mobile-to-desktop UI adaptation (macOS & Windows), hardware H.264 & embedded PTY terminal*
 
 <p>
   <a href="https://github.com/Weiney/iwRemote/releases"><img src="https://img.shields.io/badge/release-v3.1.2-059669?style=flat-square" alt="Release v3.1.2" /></a>
@@ -23,6 +23,7 @@
 
 <p>
   <a href="#feature-showcase">Feature Showcase</a> &nbsp;·&nbsp;
+  <a href="#mobile-to-desktop-ux--snug">Mobile UX (Snug)</a> &nbsp;·&nbsp;
   <a href="#core-capabilities">Core Capabilities</a> &nbsp;·&nbsp;
   <a href="#downloads--platforms">Downloads</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
@@ -31,7 +32,7 @@
 
 </div>
 
-**iwRemote** is built on a native **Rust multi-crate engine** (`tao` + `wry` OS WebView) paired with a **TypeScript / React 19 / Capacitor 7** client—eliminating cloud account walls and central signaling servers so connections, passcodes, and encryption keys stay strictly on your own devices.
+**iwRemote** is built on a native **Rust multi-crate engine** (`tao` + `wry` OS WebView) paired with a **TypeScript / React 19 / Capacitor 7** client—eliminating cloud account walls and central signaling servers so connections, passcodes, and encryption keys stay strictly on your own devices. Built to solve **the UI and interaction mismatch when controlling a desktop from a phone or tablet**, **iwRemote pairs seamlessly with [`snug`](https://github.com/zephyr4123/snug) on macOS and ships a built-in Snug-class mobile UI adaptation directly on Windows**—replacing black-bar letterboxing, microscopic text, and virtual-mouse fumbling with single-app full-screen framing, instant app switching, and native-feeling touch gestures.
 
 ## Feature Showcase
 
@@ -50,7 +51,35 @@
   </tr>
   <tr>
     <td align="center"><sub>Paper Stone Home &amp; <code>iwr://</code> QR · WoL Devices · Daylight Desktop · Live Telemetry HUD · Files &amp; PTY Terminal</sub></td>
-    <td align="center"><sub><code>iwr://</code> Deep-Link · <code>1080×1842</code> Portrait Display · Dual Capsules &amp; 5-Orb Fan · Workbench · CJK IME Strip</sub></td>
+    <td align="center"><sub><code>iwr://</code> Deep-Link · Single-App Mobile Full-Screen Fit · App Console · Dual Capsules &amp; 5-Orb Fan · CJK IME Strip</sub></td>
+  </tr>
+</table>
+
+## Mobile-to-Desktop UX & Snug
+
+> **Why does desktop remote control feel so awkward on a phone or tablet?**
+> Traditional remote desktop tools simply shrink a `16:9` monitor designed for a mouse onto a small portrait screen—leaving thick black bars, overlapping windows, unreadable tiny text, accidental drags on single-finger swipes, and an ant-sized taskbar just to switch apps.
+> **[`zephyr4123/snug`](https://github.com/zephyr4123/snug)** (`brew install --cask snug`) is a widely loved open-source macOS remote-UI and touch enhancer built specifically to **fix the mobile-to-desktop layout mismatch**: it reshapes cluttered desktop windows into a **single-app full-screen view matched to your phone or iPad proportions**, scales text to comfortable readability, and adds a phone-like **App Library** plus intuitive **touch scrolling and tap gestures**—making desktop tools like Claude Code, Cursor, terminals, or browsers feel as natural as native mobile apps. **iwRemote supports Snug out of the box on macOS and builds that same mobile-first adaptation directly into Windows.**
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>🍎 macOS · Seamless Native Snug Support (Plug &amp; Play)</b><br/>
+      <sub>
+        • <b>Zero-Fuss Connect &amp; Rotate</b>: With <a href="https://github.com/zephyr4123/snug">Snug</a> running on the host Mac, iwRemote automatically syncs your phone or tablet proportions on connect and rotation—no manual display picking, mouse-mode toggling, or cursor cleanup required (technical details in <a href="docs/snug-macos-integration.md">macOS Snug Integration</a>).<br/>
+        • <b>Single-App Fit + Native Touch Gestures</b>: Your chosen desktop app fills the phone portrait or iPad screen cleanly; mobile clients automatically switch to <b>1:1 Direct Touch</b> so tapping, scrolling, and long-press right-clicking match mobile intuition.<br/>
+        • <b>Clean Desktop Restore on Disconnect</b>: Your Mac's original desktop layout stays untouched during the session and restores cleanly the moment you hang up.
+      </sub>
+    </td>
+    <td width="50%" valign="top">
+      <b>🪟 Windows · Built-In Snug-Class Mobile UI Adaptation (No Companion App Needed)</b><br/>
+      <sub>
+        <i>Snug officially supports macOS only—so iwRemote builds the same mobile UI and interaction reshaping directly into the Windows host:</i><br/>
+        • <b>Desktop Windows Become Full-Screen Mobile Pages</b>: Automatically reframes apps to match portrait phone or tablet proportions with <b>Readable / Sharpest</b> clarity presets and hides taskbar clutter—ending black bars, squinting at tiny text, and overlapping windows (even desktop apps with strict minimum widths scale cleanly in full).<br/>
+        • <b>Phone-Style App Console for Instant Launch &amp; Switching</b>: Opens straight into a clean grid of <b>running windows and installed apps</b> with pinned favorites and <b>Pinyin initial search</b> (e.g. <code>wx</code> / <code>zd</code>)—tap any app to fill the screen, and swipe along the bottom bar to switch apps without poking tiny Start menus or taskbars.<br/>
+        • <b>Fluid Touch Input + Zero-Trace Restore</b>: Combined with inertial scroll / 1:1 direct touch gestures and a zero-bleed CJK IME input strip, you can code, read docs, or reply one-handed; your physical monitor's window layout stays undisturbed and every moved window returns to its exact place on disconnect.
+      </sub>
+    </td>
   </tr>
 </table>
 
@@ -69,8 +98,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <b>Hardware H.264 &amp; Adaptive Virtual Displays</b><br/>
-      <sub>VideoToolbox H.264 to WebCodecs hardware decoding (adaptive JPEG/PNG settle), Windows 3-tier Parsec VDD, macOS <a href="https://github.com/zephyr4123/snug"><code>snug</code></a> window restoration, and Linux Wayland/X11.</sub>
+      <b>Mobile-Native Desktop UX (macOS Snug &amp; Built-In Windows)</b><br/>
+      <sub>Solves mobile-to-desktop layout mismatch with single-app full-screen framing, readable scaling, a Pinyin-searchable App Console with bottom quick switching, intuitive touch gestures, and automatic window restore—paired with VideoToolbox H.264 + WebCodecs and Linux Wayland/X11.</sub>
     </td>
     <td width="50%" valign="top">
       <b>Zero-Exposure Lock &amp; Privacy Curtain</b><br/>
@@ -90,7 +119,7 @@
   <tr>
     <td width="50%" valign="top">
       <b>Developer Workbench &amp; Streaming Transfers</b><br/>
-      <sub>Multi-tab PTY terminal (bundled offline <code>Symbols Nerd Font Mono</code>), bidirectional PNG clipboard, recursive folder upload, streaming STORE ZIP download, Window Workbench, and lossless PNG capture.</sub>
+      <sub>Multi-tab PTY terminal (bundled offline <code>Symbols Nerd Font Mono</code>), bidirectional PNG clipboard, recursive folder upload, streaming STORE ZIP download, Window Workbench (single-app fill &amp; quick switch), and lossless PNG capture.</sub>
     </td>
     <td width="50%" valign="top">
       <b>Compact Single Binary &amp; Signed Self-Updates</b><br/>
@@ -105,7 +134,7 @@ All official release packages and `SHA256SUMS.txt` are published on [GitHub Rele
 
 | Platform | Role | Artifacts (`v3.1.2`) | Size | Core Capabilities |
 |---|---|---|---|---|
-| **Windows x64** | Host + Controller | `iwRemote-windows-x64.exe` / `-portable.zip` | ~14 MB / ~5.5 MB | WebView2, Parsec VDD 3-tier virtual display, `iwRemoteService` Winlogon unlock, `Windows Hello` / `DPAPI` |
+| **Windows x64** | Host + Controller | `iwRemote-windows-x64.exe` / `-portable.zip` | ~14 MB / ~5.5 MB | WebView2, built-in Snug-class mobile UI adaptation & App Console, `iwRemoteService` Winlogon unlock, `Windows Hello` / `DPAPI` |
 | **macOS** (`arm64` / `x64`) | Host + Controller | `iwRemote-macos-{arm64,x64}.dmg` / `.app.zip` | ~12 MB / ~5.7 MB | VideoToolbox H.264, `zephyr4123/snug` companion, `NSWindowSharingNone` curtain, `Touch ID` vault |
 | **Linux x64** | Host + Controller | `iwRemote-linux-x64.deb` / `.tar.gz` | ~12 MB | Wayland & X11 (XRandR) capture, `uinput` / XTest input, PipeWire audio, `loginctl` session lock |
 | **iOS / iPadOS** | Controller | `iwRemote-ios-unsigned.ipa` | ~2.3 MB | Native fullscreen, Magic Keyboard indirect scroll, Apple Pencil pressure/tilt, `Face ID` / Keychain vault |

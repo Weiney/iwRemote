@@ -5,7 +5,7 @@
 ## 目录
 
 - [1. 无服务端 P2P 发现、WoL 唤醒与可选零知识中继](#1-无服务端-p2p-发现wol-唤醒与可选零知识中继)
-- [2. 硬件 H.264 流媒体与自适应虚拟屏](#2-硬件-h264-流媒体与自适应虚拟屏)
+- [2. 移动端桌面界面适配（Snug 协同 / Windows 内置）与硬件 H.264 流媒体](#2-移动端桌面界面适配snug-协同--windows-内置与硬件-h264-流媒体)
 - [3. 零暴露安全与锁屏穿透](#3-零暴露安全与锁屏穿透)
 - [4. 移动端、iPad Pro 妙控键盘与 Apple Pencil 引擎](#4-移动端ipad-pro-妙控键盘与-apple-pencil-引擎)
 - [5. 开发者工作台与自更新](#5-开发者工作台与自更新)
@@ -29,13 +29,15 @@
 
 ---
 
-## 2. 硬件 H.264 流媒体与自适应虚拟屏
+## 2. 移动端桌面界面适配（Snug 协同 / Windows 内置）与硬件 H.264 流媒体
 
+- **核心定位：解决移动端操作桌面端的页面与交互不适配问题**：传统远控只是把为大横屏与鼠标设计的电脑桌面直接缩小投到手机或平板上，导致上下黑边、多窗口层叠遮挡、文字细小难以点按、手滑易误拖，以及在微小任务栏里切软件的糟糕体验。开源工具 [`zephyr4123/snug`](https://github.com/zephyr4123/snug)（`brew install --cask snug`）在 macOS 上率先以「贴合手机/平板比例的单应用全屏 + 清晰字号 + App 资源库 + 原生触屏手势」解决了这一痛点——让在手机上使用 Claude Code、Cursor、终端或桌面浏览器像刷原生手机 App 一样顺手。**iwRemote 不仅在 macOS 上原生无缝适配 Snug，同时在 Windows 被控端直接内置了同款「类 Snug」单应用铺满舞台、应用控制台（App Console）、舒适字号缩放与触屏交互体验，免装额外伴侣软件且全程不打乱物理主屏布局。**
 - **VideoToolbox H.264 与 WebCodecs 硬件解码**：macOS 被控端采用原生 VideoToolbox 硬件编码，通过视频通道（`CHAN_VIDEO = 0x03`）直推 `VIDEO_CODEC_H264`（`codec = 4`），控制端通过浏览器 WebCodecs 硬件解码渲染，并在不支持的环境中自动回退至自适应 JPEG 帧流，全程受 **2 帧在途 `video-ack` 背压**控制延迟。
-- **Windows 3 级虚拟屏（VDD）架构**：
-  1. **Tier 1 · Parsec VDD**：通过 `SetupAPI` + `DeviceIoControl` 动态挂载虚拟扩展屏与心跳保活，严格校验非物理主屏适配器后再调整分辨率。
-  2. **Tier 2 · 外接虚拟副屏**：自动识别并切换外接虚拟显示器或 HDMI 欺骗器。
-  3. **Tier 3 · 内置模拟驱动**：通过 `--fake-vdd` / `IWR_FAKE_VDD=1` 为 CI 与跨平台 E2E 测试提供多屏生命周期模拟。
+- **Windows 内置「类 Snug」移动端界面重塑与 3 级 VDD 底层支撑**：
+  1. **纯净无任务栏与「应用控制台（App Console）」**：`WindowsTaskbarGuard` 自动隐藏适配画面中的任务栏干扰；连入空舞台时自动唤起**应用控制台**，支持**「运行中 / 全部应用」双视图**、**拼音首字母检索**（如 `wx` / `zd`）、常用应用置顶、一键启动远端应用，或将主屏窗口无损调入并单应用铺满全屏（`snug-fit`，自动补偿 Win32 DWM 隐形阴影边框 `compensate_dwm_extended_frame`），配合底部 `SnugStageBar` 左右快速切窗，全程不打乱物理主屏原有窗口布局。
+  2. **断开零痕迹归位与崩溃自愈**：会话结束或异常断连时，`WindowRestoreManager` 与 `WindowsTaskbarGuard` 原子级将调入的窗口撤回物理主屏原位、恢复任务栏并释放适配显示（带持久化状态标记，崩溃重启亦自动自愈恢复）。
+  3. **Tier 1 · Parsec VDD & Virtual-Display-Driver（MTT VDD）**：支持通过 `SetupAPI` + `DeviceIoControl` 驱动 **Parsec VDD**，以及通过命名管道与配置同步驱动 **MTT `Virtual-Display-Driver`**（自动合并注入手机竖屏 `1080×1900` 舒适字号 / `1320×2322` 原生超清、平板 `4:3` 等专属比例与最佳 HiDPI 缩放），严格校验非物理主屏适配器后再调整分辨率。
+  4. **Tier 2 · 外接虚拟副屏 & Tier 3 · 内置模拟驱动**：自动识别并切换外接虚拟显示器或 HDMI 欺骗器；通过 `--fake-vdd` / `IWR_FAKE_VDD=1` 为 CI 与跨平台 E2E 测试提供多屏生命周期模拟。
 - **macOS `zephyr4123/snug` 协同与状态恢复**：与 [`zephyr4123/snug`](https://github.com/zephyr4123/snug) 自动配合，按**设备形态 → 分辨率 → 宽高比**锁定 `Snug iPad Pro` 或 `Snug 手机屏`，支持 **500 ms** 热插拔检测、断开时物理窗口几何还原（`WindowRestoreManager`），以及 FullscreenSpace / 锁屏 / 虚拟屏 ID 切换后的 Dock 自动隐藏状态恢复（详见 [macOS Snug 集成指南](snug-macos-integration.md)）。
 - **Linux Wayland & X11 全栈对齐**：支持 Wayland 与 XRandR 多显示器枚举、PipeWire 音频采集/回放以及基于 `/dev/uinput` 与 XTest 的平滑输入注入。
 
