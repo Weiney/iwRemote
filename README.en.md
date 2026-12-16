@@ -25,6 +25,7 @@
   <a href="#feature-showcase">Feature Showcase</a> &nbsp;·&nbsp;
   <a href="#mobile-to-desktop-ux--snug">Mobile UX (Snug)</a> &nbsp;·&nbsp;
   <a href="#core-capabilities">Core Capabilities</a> &nbsp;·&nbsp;
+  <a href="#mobile-to-desktop-control--interaction">Mobile Controls</a> &nbsp;·&nbsp;
   <a href="#downloads--platforms">Downloads</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#architecture--documentation">Architecture &amp; Docs</a>
@@ -112,8 +113,8 @@
       <sub><code>Face ID</code> / <code>Touch ID</code> / <code>Windows Hello</code> backed by <code>DPAPI</code> / Keychain / <code>BiometricPrompt</code> / WebAuthn protects saved passwords with zero plaintext resident in idle UI.</sub>
     </td>
     <td width="50%" valign="top">
-      <b>Mobile, Magic Keyboard &amp; Apple Pencil</b><br/>
-      <sub>iPadOS native fullscreen &amp; keep-awake, morphing dual capsules &amp; 5-orb radial fan, zero-bleed CJK IME strip, Magic Keyboard indirect scroll, Apple Pencil pressure/tilt, and 3-mode touch engine.</sub>
+      <b>Thumb-First Mobile &amp; Tablet Peripherals</b><br/>
+      <sub>Thumb-zone dual capsules &amp; radial fans, 3-mode touch engine, focus-aware auto keyboard with stage lift, plus iPad Magic Keyboard &amp; Apple Pencil pass-through (see <a href="#mobile-to-desktop-control--interaction">Mobile Controls</a>).</sub>
     </td>
   </tr>
   <tr>
@@ -127,6 +128,44 @@
     </td>
   </tr>
 </table>
+
+## Mobile-to-Desktop Control & Interaction
+
+Beyond single-app display framing, iwRemote rebuilds the entire mobile input pipeline around one-handed thumb reach, keyboard occlusion prevention, and pro tablet peripherals:
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Thumb-Zone Morphing Dual Capsules &amp; Press-Drag Radial Fans</b><br/>
+      <sub>Symmetrical bottom-left/right thumb capsules (expanding one collapses the opposite into a pebble micro-capsule, guarded by a <code>Ghost-Click Guard</code>); horizontal swipe across the right capsule blind-switches monitors with two-stage Safari-style haptics (<code>.rigid</code> arm / cancel / <code>.medium</code> commit); press-and-drag without lifting blooms corner radial fans—the <b>left fan</b> switches up to 4 pooled live sessions &amp; quick-connect hosts, while the <b>right 5-orb fan</b> toggles touch modes, clipboard sync, lossless PNG screenshot, audio, and Privacy Curtain / reset zoom / show desktop; the remote lock overlay minimizes into a non-blocking top pill.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <b>3-Mode Touch Engine &amp; Instant Window Summoning</b><br/>
+      <sub>One-tap switch between <b>Inertial</b> (direct tap + haptic-damped inertial scroll), <b>Touchpad</b> (<code>1.5×</code> relative cursor micro-precision &amp; 3-finger marquee drag), and <b>Direct</b> (<code>1:1</code> absolute touch/drag)—all with 2-finger tap right-click and up to <code>5×</code> anchored pinch zoom. An empty virtual display auto-surfaces the <b>Window Summon Card</b> to pull host apps onto your mobile screen in one tap, while 3-finger swipe up opens the Pinyin-searchable Workbench and horizontal swipe on the stage bar cycles active windows.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Focus-Aware Auto Keyboard &amp; Stage Auto-Lift</b><br/>
+      <sub>Tapping a remote editable text field detects input focus to pop up the soft keyboard (or a non-intrusive floating prompt pill), automatically suppressed whenever a hardware keyboard or mouse/trackpad is attached; when the remote caret sits in the lower screen half, <b>Stage Auto-Lift</b> pans the viewport upward above the keyboard and resets cleanly on dismiss—paired with a zero-bleed CJK IME composition strip, <code>Esc / Tab / Del / Arrows / F1–F12</code>, and double-tap sticky modifiers (<code>Ctrl / Alt / Cmd / Shift</code>).</sub>
+    </td>
+    <td width="50%" valign="top">
+      <b>iPad Pro Magic Keyboard &amp; Apple Pencil Pass-Through</b><br/>
+      <sub>Native edge-to-edge fullscreen (hidden status bar &amp; Home indicator) with active foreground wake-lock and real-time peripheral hot-plug detection; <b>Magic Keyboard</b> two-finger indirect trackpad scrolling (<code>UIApplicationSupportsIndirectInputEvents</code> + throttled haptics); <b>Apple Pencil</b> coalesced pressure, tilt, barrel/twist, and eraser pass-through strictly isolated from palm and finger touch.</sub>
+    </td>
+  </tr>
+</table>
+
+| Surface / Gesture | Action | Interaction Details |
+|---|---|---|
+| **Bottom capsules · press & drag** | Bloom left / right corner radial fan | `320 ms` hold without lifting: left fan switches up to 4 pooled sessions / hosts; right 5-orb fan toggles touch mode, paste, PNG shot, audio & Privacy Curtain / reset zoom |
+| **Right capsule horiz. swipe / swipe up** | Blind-switch monitor / open HUD & sheet | Horizontal swipe (`32 px`) cycles displays with two-stage haptics; swipe up toggles Telemetry HUD (left) or Control Center sheet (right) |
+| **Stage 1-finger tap & move** | Drive remote input in active touch mode | **Inertial** (direct tap + haptic inertial scroll / `350 ms` drag) · **Touchpad** (`1.5×` relative cursor) · **Direct** (`1:1` absolute touch/drag) |
+| **Stage 2-finger tap / pinch / pan** | Right-click / up to `5×` zoom / scroll or pan | 2-finger tap right-clicks; pinch zooms up to `5×`; parallel 2-finger pan scrolls wheel or pans zoomed / lifted viewport |
+| **Stage 3-finger swipe up / stage-bar swipe** | Open Window Workbench / cycle windows | 3-finger swipe up opens Pinyin-searchable Workbench (3-finger move in Touchpad drags `360°`); bottom stage-bar horizontal swipe cycles active windows |
+| **Tap remote text field / attach peripheral** | Auto keyboard + Stage Auto-Lift / pass-through | `950 ms` focus gate raises keyboard & pans lower-half carets above occlusion; hardware keyboard/mouse or Apple Pencil auto-suppresses soft keyboard |
+
+> For the full 3-mode touch matrix, capsule thresholds, and peripheral bridge internals, see **[Full Feature Reference · Section 4](docs/features.md#4-移动端ipad-pro-妙控键盘与-apple-pencil-引擎)**.
 
 ## Downloads & Platforms
 
