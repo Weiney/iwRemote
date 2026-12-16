@@ -9,57 +9,17 @@
 Account-Free Direct P2P · End-to-End Encrypted · ~12 MB Single Binary (Windows · macOS · Linux · iOS · Android · Web)
 
 <p>
-  <a href="https://github.com/Weiney/iwRemote/releases"><img src="https://img.shields.io/badge/release-v3.1.2-059669?style=flat-square" alt="Release v3.1.2" /></a>
+  <a href="https://github.com/Weiney/iwRemote/releases/latest"><img src="https://img.shields.io/badge/release-v3.1.2-059669?style=flat-square" alt="Release v3.1.2" /></a>
   <a href="https://github.com/Weiney/iwRemote/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Weiney/iwRemote/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
-  <a href="#download"><img src="https://img.shields.io/badge/Platforms-Win%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Web-334155?style=flat-square" alt="Platforms" /></a>
+  <a href="https://github.com/Weiney/iwRemote/releases/latest"><img src="https://img.shields.io/badge/Platforms-Win%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Web-334155?style=flat-square" alt="Platforms" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="License MIT" /></a>
 </p>
-<p>🌐 <a href="README.md">简体中文</a> · <b>English</b><br/><a href="#download">Download</a> · <a href="#why-iwremote">Why iwRemote</a> · <a href="#mobile-and-tablet-experience">Mobile UX</a> · <a href="#docs-and-source">Docs &amp; Source</a></p>
+<p>🌐 <a href="README.md">简体中文</a> · <b>English</b><br/><a href="https://github.com/Weiney/iwRemote/releases/latest">Releases</a> · <a href="#why-iwremote">Why iwRemote</a> · <a href="#mobile-and-tablet-experience">Mobile UX</a> · <a href="#quick-start">Quick Start</a> · <a href="#docs-and-source">Docs &amp; Source</a></p>
 </div>
 
-<table>
-  <tr><th width="72%" align="center">🖥️ Desktop (Windows · macOS · Linux)</th><th width="28%" align="center">📱 Mobile (iOS · iPadOS · Android)</th></tr>
-  <tr>
-    <td align="center" valign="middle"><img src="docs/assets/demo-desktop.gif" alt="iwRemote Desktop Demo" width="100%" /></td>
-    <td align="center" valign="middle"><img src="docs/assets/demo-mobile.gif" alt="iwRemote Mobile Demo" width="100%" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Zero-config pairing QR · LAN auto-discovery &amp; Wake-on-LAN (WoL) · Built-in multi-tab terminal &amp; file transfer</sub></td>
-    <td align="center"><sub>Desktop apps fit mobile proportions cleanly · Instant initial/Pinyin app launcher · One-handed dual thumb capsules</sub></td>
-  </tr>
-</table>
-
-## Download
-
-| Platform | 1-Click Download (`v3.1.2`) | Size & Highlights |
-|---|---|---|
-| **Windows (`x64`)** | [`iwRemote-windows-x64.exe`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-windows-x64.exe) (Installer) · [`iwRemote-windows-x64-portable.zip`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-windows-x64-portable.zip) (Portable) | ~14 MB · Host + Controller, built-in mobile full-screen fit & App Console |
-| **macOS (`Apple Silicon` / `Intel`)** | [`iwRemote-macos-arm64.dmg`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-macos-arm64.dmg) (Apple Silicon) · [`iwRemote-macos-x64.dmg`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-macos-x64.dmg) (Intel) | ~12 MB · Host + Controller, plug-and-play with [Snug](https://github.com/zephyr4123/snug) |
-| **Linux (`x64`)** | [`iwRemote-linux-x64.deb`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-linux-x64.deb) · [`iwRemote-linux-x64.tar.gz`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-linux-x64.tar.gz) | ~12 MB · Host + Controller, Wayland & X11 support |
-| **iOS / iPadOS** | [`iwRemote-ios-unsigned.ipa`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-ios-unsigned.ipa) | ~2.3 MB · Controller, Magic Keyboard & Apple Pencil pass-through |
-| **Android** | [`iwRemote-android.apk`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-android.apk) | ~4.8 MB · Controller, full one-handed capsule touch controls |
-| **Web Browser** | [`iwRemote-web.zip`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-web.zip) | ~1.6 MB · Zero-install encrypted browser client, static self-hosting ready |
-
-Browse [all release packages & checksums (`SHA256SUMS.txt`)](https://github.com/Weiney/iwRemote/releases/latest).
-
-**Connect in 30 Seconds:**
-1. **Open iwRemote on your computer**: No sign-up required—your connection passcode and pairing QR code appear immediately on the home screen.
-2. **Scan or connect in one click**: Tap **Share Link / Scan QR** on your phone for instant multi-path P2P racing, or click any online peer under **LAN Devices** on desktop/web (sleeping PCs support Wake-on-LAN).
-
-<details>
-<summary>💡 First-Run Permissions, Headless Daemon &amp; Self-Hosted Blind Relay (Click to expand)</summary>
-
-- **macOS**: On first launch of an unsigned build, run `xattr -cr /Applications/iwRemote.app` and grant **Screen Recording** and **Accessibility** in System Settings → Privacy & Security (`brew install --cask snug` enables macOS adaptive mobile display framing).
-- **Windows**: To remotely unlock Windows lock screens and UAC secure desktops, enable `iwRemoteService` in one click under Settings → Advanced → Security & Lock Screen.
-
-```bash
-# Headless controlled host (CLI daemon mode, no GUI window)
-iwRemote --headless-host --port 21120
-# Self-hosted zero-knowledge blind relay (forwards end-to-end encrypted ciphertext only)
-iwRemote --relay --port 21121 --relay-token "your-secret-relay-token"
-```
-
-</details>
+<p align="center">
+  <img src="docs/assets/hero-showcase.gif" alt="iwRemote Showcase: Zero-Account QR Pairing, Mobile-Native Fullscreen Framing, Thumb Radial Fan & Instant Privacy Lock" width="100%" />
+</p>
 
 ## Why iwRemote
 
@@ -84,6 +44,26 @@ Beyond fitting desktop apps cleanly onto a mobile screen, iwRemote redesigns the
 - **iPad Pro Desktop-Class Peripherals**: Immersive wake-locked fullscreen automatically hides the soft keyboard when a **Magic Keyboard or physical keyboard/mouse** connects, supporting smooth two-finger trackpad scrolling and native **Apple Pencil** pressure/tilt pass-through with palm rejection.
 
 > For the complete touch gesture table, CLI flags, and cryptographic protocol details, see the **[Full Feature Reference](docs/features.md)**.
+
+## Quick Start
+
+1. **Download & open iwRemote**: Grab your platform build from **[GitHub Releases](https://github.com/Weiney/iwRemote/releases/latest)** (Windows · macOS · Linux · iOS · Android · Web)—no sign-up required; your connection passcode and pairing QR code appear immediately on the home screen.
+2. **Scan or connect in one click**: Tap **Share Link / Scan QR** on your phone for instant multi-path P2P racing, or click any online peer under **LAN Devices** on desktop/web (sleeping PCs support Wake-on-LAN).
+
+<details>
+<summary>💡 First-Run Permissions, Headless Daemon &amp; Self-Hosted Blind Relay (Click to expand)</summary>
+
+- **macOS**: On first launch of an unsigned build, run `xattr -cr /Applications/iwRemote.app` and grant **Screen Recording** and **Accessibility** in System Settings → Privacy & Security (`brew install --cask snug` enables macOS adaptive mobile display framing).
+- **Windows**: To remotely unlock Windows lock screens and UAC secure desktops, enable `iwRemoteService` in one click under Settings → Advanced → Security & Lock Screen.
+
+```bash
+# Headless controlled host (CLI daemon mode, no GUI window)
+iwRemote --headless-host --port 21120
+# Self-hosted zero-knowledge blind relay (forwards end-to-end encrypted ciphertext only)
+iwRemote --relay --port 21121 --relay-token "your-secret-relay-token"
+```
+
+</details>
 
 ## Docs and Source
 

@@ -9,57 +9,17 @@
 免账号直连 · 端到端加密 · ~12 MB 极速单文件（Windows · macOS · Linux · iOS · Android · Web）
 
 <p>
-  <a href="https://github.com/Weiney/iwRemote/releases"><img src="https://img.shields.io/badge/release-v3.1.2-059669?style=flat-square" alt="Release v3.1.2" /></a>
+  <a href="https://github.com/Weiney/iwRemote/releases/latest"><img src="https://img.shields.io/badge/release-v3.1.2-059669?style=flat-square" alt="Release v3.1.2" /></a>
   <a href="https://github.com/Weiney/iwRemote/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Weiney/iwRemote/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
-  <a href="#立即下载"><img src="https://img.shields.io/badge/Platforms-Win%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Web-334155?style=flat-square" alt="Platforms" /></a>
+  <a href="https://github.com/Weiney/iwRemote/releases/latest"><img src="https://img.shields.io/badge/Platforms-Win%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Web-334155?style=flat-square" alt="Platforms" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="License MIT" /></a>
 </p>
-<p>🌐 <b>简体中文</b> · <a href="README.en.md">English</a><br/><a href="#立即下载">立即下载</a> · <a href="#为什么选择-iwremote">核心亮点</a> · <a href="#移动端与平板体验">移动端体验</a> · <a href="#进阶文档与源码">进阶文档</a></p>
+<p>🌐 <b>简体中文</b> · <a href="README.en.md">English</a><br/><a href="https://github.com/Weiney/iwRemote/releases/latest">下载安装包</a> · <a href="#为什么选择-iwremote">核心亮点</a> · <a href="#移动端与平板体验">移动端体验</a> · <a href="#快速上手">快速上手</a> · <a href="#进阶文档与源码">进阶文档</a></p>
 </div>
 
-<table>
-  <tr><th width="72%" align="center">🖥️ 桌面端（Windows · macOS · Linux）</th><th width="28%" align="center">📱 移动端（iOS · iPadOS · Android）</th></tr>
-  <tr>
-    <td align="center" valign="middle"><img src="docs/assets/demo-desktop.gif" alt="iwRemote 桌面端功能演示" width="100%" /></td>
-    <td align="center" valign="middle"><img src="docs/assets/demo-mobile.gif" alt="iwRemote 移动端功能演示" width="100%" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>免配置生成连接二维码 · 局域网自动发现与远程开机（WoL） · 内置多标签终端与文件互传</sub></td>
-    <td align="center"><sub>电脑软件按手机屏比例清晰铺满 · 拼音首字母秒切应用 · 底部单手双胶囊盲操</sub></td>
-  </tr>
-</table>
-
-## 立即下载
-
-| 平台 | 一键下载（`v3.1.2`） | 体积与说明 |
-|---|---|---|
-| **Windows (`x64`)** | [`iwRemote-windows-x64.exe`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-windows-x64.exe)（安装版） · [`iwRemote-windows-x64-portable.zip`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-windows-x64-portable.zip)（绿色便携版） | ~14 MB · 被控 + 主控，原生内置移动端全屏适配与应用面板 |
-| **macOS (`Apple Silicon` / `Intel`)** | [`iwRemote-macos-arm64.dmg`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-macos-arm64.dmg)（Apple Silicon） · [`iwRemote-macos-x64.dmg`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-macos-x64.dmg)（Intel） | ~12 MB · 被控 + 主控，开箱无缝协同 [Snug](https://github.com/zephyr4123/snug) |
-| **Linux (`x64`)** | [`iwRemote-linux-x64.deb`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-linux-x64.deb) · [`iwRemote-linux-x64.tar.gz`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-linux-x64.tar.gz) | ~12 MB · 被控 + 主控，支持 Wayland 与 X11 |
-| **iOS / iPadOS** | [`iwRemote-ios-unsigned.ipa`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-ios-unsigned.ipa) | ~2.3 MB · 主控端，支持妙控键盘与 Apple Pencil 透传 |
-| **Android** | [`iwRemote-android.apk`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-android.apk) | ~4.8 MB · 主控端，全套单手胶囊触控体验 |
-| **Web 浏览器** | [`iwRemote-web.zip`](https://github.com/Weiney/iwRemote/releases/latest/download/iwRemote-web.zip) | ~1.6 MB · 零安装浏览器加密直连，支持静态自托管 |
-
-全部发行产物与校验清单见 [全部发行包与校验文件 (`SHA256SUMS.txt`)](https://github.com/Weiney/iwRemote/releases/latest)。
-
-**30 秒两步连接：**
-1. **电脑打开 iwRemote**：无需注册登录，首页自动生成本机连接口令与二维码。
-2. **扫码或一键直连**：手机点击「分享链接 / 扫码」即刻多路竞速直连；电脑或浏览器可在「局域网在线设备」一键直连（关机设备支持 WoL 远程唤醒）。
-
-<details>
-<summary>💡 首次运行权限、无头守护与自建盲转中继（按需展开）</summary>
-
-- **macOS**：首次打开未公证应用可执行 `xattr -cr /Applications/iwRemote.app`，并在「系统设置 → 隐私与安全性」开启**屏幕录制**与**辅助功能**（配合 `brew install --cask snug` 即可启用 macOS 手机专属屏适配）。
-- **Windows**：如需远程解锁锁屏 / UAC 安全桌面，可在「设置 → 高级选项 → 安全与锁屏」一键启用 `iwRemoteService`。
-
-```bash
-# 无头被控宿主机（CLI 守护模式，不创建桌面窗口）
-iwRemote --headless-host --port 21120
-# 自建零知识盲转中继（仅转发端到端加密密文）
-iwRemote --relay --port 21121 --relay-token "your-secret-relay-token"
-```
-
-</details>
+<p align="center">
+  <img src="docs/assets/hero-showcase.gif" alt="iwRemote 核心体验演示：免账号扫码秒连、手机全屏适配、单手双胶囊轮盘与离手防窥锁屏" width="100%" />
+</p>
 
 ## 为什么选择 iwRemote
 
@@ -84,6 +44,26 @@ iwRemote --relay --port 21121 --relay-token "your-secret-relay-token"
 - **iPad Pro 桌面级外设直通**：沉浸全屏防休眠，接入**妙控键盘 / 物理键鼠**自动收起软键盘并支持触控板双指平滑滚动；**Apple Pencil** 原生透传压感与倾角并隔离手掌误触。
 
 > 完整触控手势表、CLI 参数与加密协议细节请参阅 **[完整特性文档](docs/features.md)**。
+
+## 快速上手
+
+1. **下载并打开 iwRemote**：前往 **[GitHub Releases](https://github.com/Weiney/iwRemote/releases/latest)** 获取对应平台安装包（Windows · macOS · Linux · iOS · Android · Web），无需注册登录，首页自动生成本机连接口令与二维码。
+2. **扫码或一键直连**：手机点击「分享链接 / 扫码」即刻多路竞速直连；电脑或浏览器可在「局域网在线设备」一键直连（关机设备支持 WoL 远程唤醒）。
+
+<details>
+<summary>💡 首次运行权限、无头守护与自建盲转中继（按需展开）</summary>
+
+- **macOS**：首次打开未公证应用可执行 `xattr -cr /Applications/iwRemote.app`，并在「系统设置 → 隐私与安全性」开启**屏幕录制**与**辅助功能**（配合 `brew install --cask snug` 即可启用 macOS 手机专属屏适配）。
+- **Windows**：如需远程解锁锁屏 / UAC 安全桌面，可在「设置 → 高级选项 → 安全与锁屏」一键启用 `iwRemoteService`。
+
+```bash
+# 无头被控宿主机（CLI 守护模式，不创建桌面窗口）
+iwRemote --headless-host --port 21120
+# 自建零知识盲转中继（仅转发端到端加密密文）
+iwRemote --relay --port 21121 --relay-token "your-secret-relay-token"
+```
+
+</details>
 
 ## 进阶文档与源码
 
