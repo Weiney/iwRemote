@@ -75,6 +75,7 @@ export interface Settings {
     touchMode: TouchMode;
     keyboardPopupMode?: KeyboardPopupMode;
     outputScalePermille?: OutputScalePermille;
+    shortcutGrabEnabled?: boolean;
   };
 }
 
@@ -308,6 +309,20 @@ export interface PeripheralState {
   readonly hasExternalPeripheral: boolean;
 }
 
+export interface ShortcutGrabState {
+  readonly active: boolean;
+  readonly enabled: boolean;
+  readonly pausedByEscape: boolean;
+  readonly permissionMissing: boolean;
+  readonly platformSupported: boolean;
+}
+
+export interface ShortcutGrabUpdate {
+  readonly enabled?: boolean;
+  readonly captureEligible?: boolean;
+  readonly pausedByEscape?: boolean;
+}
+
 /** Host-side controls (desktop only). */
 export interface HostControl {
   getPasswords(): Promise<{ temp: string; hasPermanent: boolean }>;
@@ -376,6 +391,8 @@ export interface PlatformAdapter {
   ): Promise<void>;
   closeViewer(): void;
   setFullscreen(on: boolean): Promise<void>;
+  setShortcutGrabState?(update: ShortcutGrabUpdate): Promise<void>;
+  onShortcutGrabState?(cb: (state: ShortcutGrabState) => void): Unsubscribe;
   setScreenOrientation?(mode: ScreenOrientationMode): Promise<void>;
   /** Prevents or restores OS screen dimming / auto-lock while a foreground session is active. */
   setKeepAwake?(enabled: boolean): Promise<void>;

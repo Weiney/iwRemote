@@ -38,6 +38,8 @@ import {
   type RecentEntry,
   type SessionMode,
   type Settings,
+  type ShortcutGrabState,
+  type ShortcutGrabUpdate,
   type Unsubscribe,
   type UpdateCheckResult,
   type UpdateInstallOptions,
@@ -287,14 +289,17 @@ function normalizeNativeSettings(raw: Settings): Settings {
   const rawMode = (raw.viewer as { touchMode?: unknown }).touchMode;
   const rawPopupMode = (raw.viewer as { keyboardPopupMode?: unknown }).keyboardPopupMode;
   const rawScalePermille = (raw.viewer as { outputScalePermille?: unknown }).outputScalePermille;
+  const rawShortcutGrab = (raw.viewer as { shortcutGrabEnabled?: unknown }).shortcutGrabEnabled;
   const normalizedMode = normalizeTouchMode(rawMode, "touchpad");
   const normalizedPopupMode = normalizeKeyboardPopupMode(rawPopupMode, "auto");
   const normalizedScalePermille = normalizeOutputScalePermille(rawScalePermille, 1000);
+  const normalizedShortcutGrab = typeof rawShortcutGrab === "boolean" ? rawShortcutGrab : true;
   if (
     normalizedClose === raw.closeBehavior &&
     normalizedMode === rawMode &&
     normalizedPopupMode === rawPopupMode &&
     normalizedScalePermille === rawScalePermille &&
+    normalizedShortcutGrab === rawShortcutGrab &&
     !normalizedPerms
   ) {
     return raw;
@@ -308,6 +313,7 @@ function normalizeNativeSettings(raw: Settings): Settings {
       touchMode: normalizedMode,
       keyboardPopupMode: normalizedPopupMode,
       outputScalePermille: normalizedScalePermille,
+      shortcutGrabEnabled: normalizedShortcutGrab,
     },
   };
 }
@@ -428,6 +434,7 @@ export function createNativeDesktopAdapter(
   const vdStatusTopic = new Topic<VirtualDisplayStatus>();
   const clipboardTopic = new Topic<string>();
   const closeRequestedTopic = new Topic<void>();
+  const shortcutGrabTopic = new Topic<ShortcutGrabState>();
   const deepLinkListeners = new Set<(link: ConnectLinkData) => void>();
   let bufferedDeepLink: ConnectLinkData | null = null;
   let lastHandledDeepLink: { key: string; at: number } | null = null;
@@ -534,6 +541,17 @@ export function createNativeDesktopAdapter(
         break;
       case "window:close-requested":
         closeRequestedTopic.emit();
+        break;
+      case "viewer:shortcut-grab-state":
+        if (isObj(payload)) {
+          shortcutGrabTopic.emit({
+            active: Boolean(payload.active),
+            enabled: payload.enabled !== false,
+            pausedByEscape: Boolean(payload.pausedByEscape),
+            permissionMissing: Boolean(payload.permissionMissing),
+            platformSupported: Boolean(payload.platformSupported),
+          });
+        }
         break;
     }
   });
@@ -767,6 +785,10 @@ export function createNativeDesktopAdapter(
     async setFullscreen(on: boolean) {
       await bridge.invoke("viewer.setFullscreen", { on });
     },
+    async setShortcutGrabState(update: ShortcutGrabUpdate) {
+      await bridge.invoke("viewer.setShortcutGrabState", update);
+    },
+    onShortcutGrabState: (cb) => shortcutGrabTopic.on(cb),
 
     async getSettings() {
       const s = normalizeNativeSettings(await bridge.invoke<Settings>("settings.get"));

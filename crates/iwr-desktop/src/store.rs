@@ -98,7 +98,7 @@ impl Default for AcceptMethods {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewerSettings {
     pub scale_mode: ScaleMode,
@@ -106,6 +106,20 @@ pub struct ViewerSettings {
     pub touch_mode: TouchMode,
     #[serde(default)]
     pub keyboard_popup_mode: KeyboardPopupMode,
+    #[serde(default = "default_true")]
+    pub shortcut_grab_enabled: bool,
+}
+
+impl Default for ViewerSettings {
+    fn default() -> Self {
+        Self {
+            scale_mode: ScaleMode::default(),
+            show_stats: false,
+            touch_mode: TouchMode::default(),
+            keyboard_popup_mode: KeyboardPopupMode::default(),
+            shortcut_grab_enabled: true,
+        }
+    }
 }
 
 const fn default_true() -> bool {
@@ -233,6 +247,7 @@ pub struct ViewerSettingsPatch {
     pub show_stats: Option<bool>,
     pub touch_mode: Option<TouchMode>,
     pub keyboard_popup_mode: Option<KeyboardPopupMode>,
+    pub shortcut_grab_enabled: Option<bool>,
 }
 
 fn deserialize_clearable_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -1157,6 +1172,9 @@ impl DesktopStore {
             }
             if let Some(kpm) = v.keyboard_popup_mode {
                 next_settings.viewer.keyboard_popup_mode = kpm;
+            }
+            if let Some(sge) = v.shortcut_grab_enabled {
+                next_settings.viewer.shortcut_grab_enabled = sge;
             }
         }
         if let Some(cb) = patch.close_behavior {

@@ -1117,4 +1117,61 @@ describe("createNativeDesktopAdapter (window.__IWR_NATIVE__)", () => {
     checkPayload = { invalid: true };
     await expect(adapter.checkForUpdates()).rejects.toThrow("Invalid update check response");
   });
+
+  it("bridges viewer.setShortcutGrabState and viewer:shortcut-grab-state events", async () => {
+    const { bridge, calls, emit } = createMockNativeBridge((method) => {
+      if (method === "app.bootstrap") {
+        return {
+          platform: "macos",
+          appVersion: "3.0.39",
+          clientId: "aabbccddeeff0011",
+          settings: defaultSettings("Local-Mac"),
+        };
+      }
+      if (method === "viewer.setShortcutGrabState") {
+        return { ok: true };
+      }
+      return null;
+    });
+
+    const adapter = createNativeDesktopAdapter(bridge, { platform: "macos", appVersion: "3.0.39" });
+    activeAdapters.push(adapter);
+    await adapter.ready;
+
+    const states: unknown[] = [];
+    const unsub = adapter.onShortcutGrabState!((state) => states.push(state));
+
+    await adapter.setShortcutGrabState!({ enabled: true, captureEligible: true });
+    expect(calls.find((c) => c.method === "viewer.setShortcutGrabState")?.params).toEqual({
+      enabled: true,
+      captureEligible: true,
+    });
+
+    emit("viewer:shortcut-grab-state", {
+      active: true,
+      enabled: true,
+      pausedByEscape: false,
+      permissionMissing: false,
+      platformSupported: true,
+    });
+    expect(states).toEqual([
+      {
+        active: true,
+        enabled: true,
+        pausedByEscape: false,
+        permissionMissing: false,
+        platformSupported: true,
+      },
+    ]);
+
+    unsub();
+    emit("viewer:shortcut-grab-state", {
+      active: false,
+      enabled: true,
+      pausedByEscape: true,
+      permissionMissing: false,
+      platformSupported: true,
+    });
+    expect(states).toHaveLength(1);
+  });
 });

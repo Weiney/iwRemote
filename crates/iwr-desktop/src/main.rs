@@ -13,6 +13,7 @@ mod macos_control_bar;
 pub mod macos_tray_panel;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tray_panel_tests;
+pub mod shortcut_grab;
 pub mod shutdown;
 pub mod single_instance;
 pub mod store;

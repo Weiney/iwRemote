@@ -22,6 +22,7 @@ import {
   MonitorSmartphone,
   PhoneOff,
   Scaling,
+  ShieldAlert,
   Sliders,
   SquareTerminal,
   Volume2,
@@ -39,6 +40,7 @@ import {
   type QualityPreset,
   type QualitySettings,
   type ScaleMode,
+  type ShortcutGrabState,
   type SpecialAction,
   type TouchMode,
   type VirtualDisplayClarity,
@@ -52,6 +54,7 @@ import { DEFAULT_CUSTOM_VIRTUAL_SIZE, type CustomVirtualDisplaySize } from "./vi
 
 export interface ViewerToolbarProps {
   adapterKind: PlatformAdapter["kind"];
+  clientPlatform?: Platform;
   canControl: boolean;
   hostPlatform?: Platform;
   displays: DisplayInfo[];
@@ -85,6 +88,9 @@ export interface ViewerToolbarProps {
   capturingScreenshot: boolean;
   activeTransfersCount: number;
   swapCmdCtrl?: boolean;
+  shortcutGrabState?: ShortcutGrabState | null;
+  onToggleShortcutGrab?(): void;
+  onOpenShortcutGrabPermission?(): void;
   onCycleDisplay(delta?: 1 | -1): void;
   onToggleVirtualDisplay(): void;
   onConfigureVirtualDisplay?: (
@@ -308,6 +314,56 @@ export function ViewerToolbar(props: ViewerToolbarProps) {
         aria-hidden={collapsed || undefined}
       >
         {!props.canControl && <span className="iwr-toolbar__badge">{t("viewer.toolbar.viewOnly")}</span>}
+
+        {props.adapterKind === "desktop" &&
+          props.canControl &&
+          props.shortcutGrabState?.platformSupported && (() => {
+            const sg = props.shortcutGrabState;
+            const isMacClient = props.clientPlatform === "macos";
+            const isWarn = sg.permissionMissing;
+            const isActive = !isWarn && sg.active;
+            const label = isWarn
+              ? t("viewer.toolbar.shortcutGrabNeedPerm")
+              : isActive
+                ? t("viewer.toolbar.shortcutGrabActive")
+                : t("viewer.toolbar.shortcutGrabPaused");
+            const hint = isWarn
+              ? t("viewer.toolbar.shortcutGrabHintNeedPerm")
+              : isActive
+                ? t(isMacClient ? "viewer.toolbar.shortcutGrabHintActiveMac" : "viewer.toolbar.shortcutGrabHintActiveWin")
+                : t(isMacClient ? "viewer.toolbar.shortcutGrabHintPausedMac" : "viewer.toolbar.shortcutGrabHintPausedWin");
+            const cls = isWarn
+              ? "iwr-shortcut-pill iwr-shortcut-pill--warn"
+              : isActive
+                ? "iwr-shortcut-pill iwr-shortcut-pill--active"
+                : "iwr-shortcut-pill iwr-shortcut-pill--paused";
+            return (
+              <button
+                type="button"
+                data-testid="shortcut-grab-pill"
+                className={cls}
+                aria-label={hint}
+                title={hint}
+                aria-pressed={isWarn ? undefined : isActive}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  if (isWarn) {
+                    props.onOpenShortcutGrabPermission?.();
+                  } else {
+                    props.onToggleShortcutGrab?.();
+                    props.onReturnFocus?.();
+                  }
+                }}
+              >
+                {isWarn ? (
+                  <ShieldAlert size={12} aria-hidden="true" />
+                ) : (
+                  <span className="iwr-shortcut-pill__dot" aria-hidden="true" />
+                )}
+                <span>{label}</span>
+              </button>
+            );
+          })()}
 
         {(props.displays.length > 0 || props.canCycleDisplay) && (
           <button

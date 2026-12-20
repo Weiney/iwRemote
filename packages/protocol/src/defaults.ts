@@ -89,6 +89,7 @@ export function defaultSettings(
       touchMode: opts?.mobile ? "inertial" : "touchpad",
       keyboardPopupMode: "auto",
       outputScalePermille: 1000,
+      shortcutGrabEnabled: true,
     },
   };
 }

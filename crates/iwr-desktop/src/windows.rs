@@ -16,9 +16,12 @@ use tao::platform::macos::WindowBuilderExtMacOS;
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
 use wry::http::{header, Request, Response, StatusCode};
+#[cfg(target_os = "windows")]
+use wry::WebViewBuilderExtWindows;
 use wry::{WebContext, WebView, WebViewBuilder};
 
 use crate::ipc::{escape_js_json, DesktopUiCmd, IpcRouter};
+use crate::shortcut_grab::{NativeKeyPayload, NativeShortcutGrabController, ShortcutGrabStatus};
 use crate::store::{CloseBehavior, ThemeSetting};
 
 mod embedded_assets {
@@ -246,6 +249,24 @@ struct ManagedWindow {
     window: Arc<Window>,
 }
 
+struct ViewerGrabEntry {
+    enabled: bool,
+    capture_eligible: bool,
+    paused_by_escape: bool,
+    last_emitted_status: Option<ShortcutGrabStatus>,
+}
+
+impl Default for ViewerGrabEntry {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capture_eligible: false,
+            paused_by_escape: false,
+            last_emitted_status: None,
+        }
+    }
+}
+
 struct WindowManager {
     router: Arc<IpcRouter>,
     start_minimized: bool,
@@ -266,6 +287,9 @@ struct WindowManager {
     _asset_server: Option<crate::asset_server::LoopbackAssetServer>,
     windows: HashMap<WindowId, ManagedWindow>,
     by_webview_id: HashMap<String, WindowId>,
+    focused_window: Option<WindowId>,
+    viewer_grab_states: HashMap<String, ViewerGrabEntry>,
+    shortcut_grab: NativeShortcutGrabController,
     last_main_close_ask_at: Option<Instant>,
     shutting_down: bool,
     on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -926,6 +950,88 @@ mod macos_frame {
             const { RefCell::new(None) };
         static PENDING_MAIN_NAV_HASH: RefCell<Option<&'static str>> =
             const { RefCell::new(None) };
+        static MENU_SHORTCUTS_SUPPRESSED: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        static SAVED_MENU_EQUIVALENTS: RefCell<Vec<(Retained<NSMenuItem>, String, NSEventModifierFlags)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    /// Temporarily clears or restores non-Edit `NSApp.mainMenu` key equivalents
+    /// (`Cmd+Q/W/H/Opt+H/M/,/1/2/3`) while a Viewer window actively grabs shortcuts.
+    pub fn set_main_menu_shortcuts_suppressed(suppressed: bool) {
+        let already = MENU_SHORTCUTS_SUPPRESSED.with(|c| c.get());
+        if already == suppressed {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        autoreleasepool(|_| {
+            if suppressed {
+                let app = NSApplication::sharedApplication(mtm);
+                // SAFETY: `NSApplication::mainMenu` returns the application's main menu on the main thread.
+                let Some(main_menu) = (unsafe { app.mainMenu() }) else {
+                    return;
+                };
+                let empty_key = NSString::from_str("");
+                let empty_mask = NSEventModifierFlags::empty();
+                let mut saved = Vec::new();
+                // SAFETY: Iterating `NSApp.mainMenu` submenus on the verified main thread.
+                unsafe {
+                    let top_count = main_menu.numberOfItems();
+                    for i in 0..top_count {
+                        let Some(top_item) = main_menu.itemAtIndex(i) else {
+                            continue;
+                        };
+                        let Some(submenu) = top_item.submenu() else {
+                            continue;
+                        };
+                        // Keep Edit menu untouched (Edit shortcuts pass through WKWebView DOM).
+                        if submenu.title().to_string() == "Edit" {
+                            continue;
+                        }
+                        let sub_count = submenu.numberOfItems();
+                        for j in 0..sub_count {
+                            let Some(item) = submenu.itemAtIndex(j) else {
+                                continue;
+                            };
+                            if item.isSeparatorItem() {
+                                continue;
+                            }
+                            let key = item.keyEquivalent().to_string();
+                            if key.is_empty() {
+                                continue;
+                            }
+                            let mask = item.keyEquivalentModifierMask();
+                            item.setKeyEquivalent(&empty_key);
+                            item.setKeyEquivalentModifierMask(empty_mask);
+                            saved.push((item, key, mask));
+                        }
+                    }
+                }
+                SAVED_MENU_EQUIVALENTS.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        *slot = saved;
+                    }
+                });
+                MENU_SHORTCUTS_SUPPRESSED.with(|c| c.set(true));
+            } else {
+                let saved = SAVED_MENU_EQUIVALENTS.with(|cell| {
+                    cell.try_borrow_mut()
+                        .map(|mut slot| std::mem::take(&mut *slot))
+                        .unwrap_or_default()
+                });
+                // SAFETY: Restoring saved `NSMenuItem` key equivalents on the verified main thread.
+                unsafe {
+                    for (item, key, mask) in saved {
+                        let ns_key = NSString::from_str(&key);
+                        item.setKeyEquivalent(&ns_key);
+                        item.setKeyEquivalentModifierMask(mask);
+                    }
+                }
+                MENU_SHORTCUTS_SUPPRESSED.with(|c| c.set(false));
+            }
+        });
     }
 
     pub fn take_pending_nav_hash() -> Option<&'static str> {
@@ -2065,6 +2171,8 @@ impl WindowManager {
         #[cfg(not(target_os = "macos"))]
         let loopback_origin: Option<String> = None;
 
+        let shortcut_grab = NativeShortcutGrabController::new(proxy.clone());
+
         Self {
             router,
             start_minimized,
@@ -2083,6 +2191,9 @@ impl WindowManager {
             _asset_server: asset_server,
             windows: HashMap::new(),
             by_webview_id: HashMap::new(),
+            focused_window: None,
+            viewer_grab_states: HashMap::new(),
+            shortcut_grab,
             last_main_close_ask_at: None,
             shutting_down: false,
             on_cleanup,
@@ -2414,6 +2525,10 @@ impl WindowManager {
             .with_autoplay(true)
             .with_clipboard(true)
             .with_initialization_script(&init_script);
+        #[cfg(target_os = "windows")]
+        if matches!(kind, WindowKind::Viewer { .. }) {
+            builder = builder.with_browser_accelerator_keys(false);
+        }
         if matches!(kind, WindowKind::Main) {
             let weak_win = Arc::downgrade(&window);
             builder = builder.with_document_title_changed_handler(move |title| {
@@ -2519,6 +2634,8 @@ impl WindowManager {
             }
         }
 
+        let is_viewer = matches!(kind, WindowKind::Viewer { .. });
+        let spawned_wid = webview_id.clone();
         self.by_webview_id.insert(webview_id.clone(), win_id);
         self.windows.insert(
             win_id,
@@ -2529,6 +2646,15 @@ impl WindowManager {
                 window,
             },
         );
+        if focused {
+            self.focused_window = Some(win_id);
+        }
+        if is_viewer {
+            self.viewer_grab_states
+                .entry(spawned_wid)
+                .or_default();
+            self.reconcile_shortcut_grab(false);
+        }
         Ok(win_id)
     }
 
@@ -3283,6 +3409,9 @@ impl WindowManager {
         let Some(managed) = self.windows.remove(&win_id) else {
             return false;
         };
+        if self.focused_window == Some(win_id) {
+            self.focused_window = None;
+        }
         self.by_webview_id.remove(&managed.webview_id);
         self.router.abort_downloads_for_webview(&managed.webview_id);
         self.router
@@ -3294,8 +3423,10 @@ impl WindowManager {
                 self.router.reject_if_pending(session_id);
             }
             WindowKind::Viewer { ref session_id } => {
+                self.viewer_grab_states.remove(&managed.webview_id);
                 self.router.discard_pending_viewer(session_id);
                 self.sync_active_viewer_lan_throttle();
+                self.reconcile_shortcut_grab(false);
             }
             WindowKind::ControlBar => {}
         }
@@ -3355,7 +3486,88 @@ impl WindowManager {
         let _ = (_win_id, theme);
     }
 
+    fn reconcile_shortcut_grab(&mut self, force_emit_focused: bool) {
+        let focused_viewer: Option<(String, isize)> = self.focused_window.and_then(|wid| {
+            let m = self.windows.get(&wid)?;
+            if !matches!(m.kind, WindowKind::Viewer { .. }) {
+                return None;
+            }
+            #[cfg(target_os = "windows")]
+            let handle = m.window.hwnd();
+            #[cfg(not(target_os = "windows"))]
+            let handle = 0isize;
+            Some((m.webview_id.clone(), handle))
+        });
+
+        let (target_wid, target_handle, escape_listen, active_grab) =
+            if let Some((ref wid, handle)) = focused_viewer {
+                let entry = self.viewer_grab_states.entry(wid.clone()).or_default();
+                let eligible = entry.enabled && entry.capture_eligible;
+                let active = eligible && !entry.paused_by_escape;
+                (Some(wid.as_str()), handle, eligible, active)
+            } else {
+                (None, 0, false, false)
+            };
+
+        let sync =
+            self.shortcut_grab
+                .sync_target(target_wid, target_handle, escape_listen, active_grab);
+
+        #[cfg(target_os = "macos")]
+        macos_frame::set_main_menu_shortcuts_suppressed(sync.active);
+
+        if let Some(reset_wid) = sync.reset_webview_id {
+            self.emit_event_to_webview(
+                &reset_wid,
+                "viewer:native-key",
+                serde_json::to_value(NativeKeyPayload::Reset).unwrap_or_else(|_| json!({ "type": "reset" })),
+            );
+        }
+
+        // Update & emit status to all open viewer windows whose effective status changed.
+        let focused_wid_owned = focused_viewer.as_ref().map(|(w, _)| w.clone());
+        let viewer_ids: Vec<String> = self
+            .windows
+            .values()
+            .filter(|w| matches!(w.kind, WindowKind::Viewer { .. }))
+            .map(|w| w.webview_id.clone())
+            .collect();
+
+        for wid in viewer_ids {
+            let is_focused = focused_wid_owned.as_deref() == Some(wid.as_str());
+            let entry = self.viewer_grab_states.entry(wid.clone()).or_default();
+            let status = ShortcutGrabStatus {
+                active: is_focused && sync.active,
+                enabled: entry.enabled,
+                paused_by_escape: entry.paused_by_escape,
+                permission_missing: sync.permission_missing,
+                platform_supported: sync.platform_supported,
+            };
+            let should_emit = entry.last_emitted_status != Some(status)
+                || (force_emit_focused && is_focused);
+            if should_emit {
+                entry.last_emitted_status = Some(status);
+                if let Ok(payload) = serde_json::to_value(status) {
+                    self.emit_event_to_webview(&wid, "viewer:shortcut-grab-state", payload);
+                }
+            }
+        }
+    }
+
+    fn on_window_focused(&mut self, win_id: WindowId) {
+        self.focused_window = Some(win_id);
+        self.reconcile_shortcut_grab(false);
+    }
+
     fn on_window_unfocused(&mut self, win_id: WindowId) {
+        if self.focused_window == Some(win_id) {
+            self.focused_window = None;
+        }
+        let kind = self.windows.get(&win_id).map(|m| m.kind.clone());
+        if matches!(kind, Some(WindowKind::Viewer { .. })) {
+            self.reconcile_shortcut_grab(false);
+            return;
+        }
         let Some(m) = self.windows.get(&win_id) else {
             return;
         };
@@ -3495,9 +3707,13 @@ impl WindowManager {
             return;
         }
         self.shutting_down = true;
+        self.shortcut_grab.stop();
+        self.viewer_grab_states.clear();
+        self.focused_window = None;
 
         #[cfg(target_os = "macos")]
         {
+            macos_frame::set_main_menu_shortcuts_suppressed(false);
             crate::macos_tray_panel::hide_tray_panel();
             crate::macos_perm_helper::close_perm_helper();
         }
@@ -3579,6 +3795,58 @@ impl WindowManager {
                         &webview_id,
                         "viewer:fullscreen",
                         json!({ "fullscreen": fullscreen }),
+                    );
+                }
+            }
+            DesktopUiCmd::UpdateViewerShortcutGrab {
+                webview_id,
+                enabled,
+                capture_eligible,
+                paused_by_escape,
+            } => {
+                let entry = self.viewer_grab_states.entry(webview_id.clone()).or_default();
+                if let Some(v) = enabled {
+                    entry.enabled = v;
+                    if v {
+                        entry.paused_by_escape = false;
+                    }
+                }
+                if let Some(v) = capture_eligible {
+                    entry.capture_eligible = v;
+                }
+                if let Some(v) = paused_by_escape {
+                    entry.paused_by_escape = v;
+                }
+                // Force emission back to the requesting webview so initial mount syncs state.
+                entry.last_emitted_status = None;
+                self.reconcile_shortcut_grab(true);
+            }
+            DesktopUiCmd::ViewerNativeKeyBatch { webview_id, events } => {
+                for evt in events {
+                    if let Ok(payload) = serde_json::to_value(&evt) {
+                        self.emit_event_to_webview(&webview_id, "viewer:native-key", payload);
+                    }
+                }
+            }
+            DesktopUiCmd::ShortcutGrabEscapeToggled { webview_id } => {
+                let entry = self.viewer_grab_states.entry(webview_id.clone()).or_default();
+                entry.paused_by_escape = !entry.paused_by_escape;
+                entry.last_emitted_status = None;
+                self.emit_event_to_webview(
+                    &webview_id,
+                    "viewer:native-key",
+                    serde_json::to_value(NativeKeyPayload::Reset)
+                        .unwrap_or_else(|_| json!({ "type": "reset" })),
+                );
+                self.reconcile_shortcut_grab(true);
+            }
+            DesktopUiCmd::ShortcutGrabTapTimeout { webview_id } => {
+                if let Some(wid) = webview_id {
+                    self.emit_event_to_webview(
+                        &wid,
+                        "viewer:native-key",
+                        serde_json::to_value(NativeKeyPayload::Reset)
+                            .unwrap_or_else(|_| json!({ "type": "reset" })),
                     );
                 }
             }
@@ -3848,6 +4116,13 @@ pub fn run_gui(
                 ..
             } => {
                 wm.on_window_theme_changed(window_id, theme);
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Focused(true),
+                ..
+            } => {
+                wm.on_window_focused(window_id);
             }
             Event::WindowEvent {
                 window_id,

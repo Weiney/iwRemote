@@ -163,6 +163,79 @@ pub const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
 pub const CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 pub const CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 pub const CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+pub const CG_EVENT_FLAG_MASK_NUMERIC_PAD: u64 = 0x0020_0000;
+pub const CG_EVENT_FLAG_MASK_SECONDARY_FN: u64 = 0x0080_0000;
+pub const CG_EVENT_FLAG_MASK_NON_COALESCED: u64 = 0x0000_0100;
+
+/// Device-dependent left/right modifier bits (`IOKit/hidsystem/IOLLEvent.h`).
+pub const NX_DEVICE_LCTL_KEY_MASK: u64 = 0x0000_0001;
+pub const NX_DEVICE_LSHIFT_KEY_MASK: u64 = 0x0000_0002;
+pub const NX_DEVICE_RSHIFT_KEY_MASK: u64 = 0x0000_0004;
+pub const NX_DEVICE_LCMD_KEY_MASK: u64 = 0x0000_0008;
+pub const NX_DEVICE_RCMD_KEY_MASK: u64 = 0x0000_0010;
+pub const NX_DEVICE_LALT_KEY_MASK: u64 = 0x0000_0020;
+pub const NX_DEVICE_RALT_KEY_MASK: u64 = 0x0000_0040;
+pub const NX_DEVICE_RCTL_KEY_MASK: u64 = 0x0000_2000;
+
+/// Hardware key-class flags macOS WindowServer / symbolic hotkeys expect on navigation,
+/// arrow, function, and numpad events (e.g. `Ctrl+Arrow` for Spaces / Mission Control).
+pub fn macos_extra_key_flags(code: &str) -> u64 {
+    match code {
+        "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" => {
+            CG_EVENT_FLAG_MASK_NUMERIC_PAD | CG_EVENT_FLAG_MASK_SECONDARY_FN
+        }
+        "Home"
+        | "End"
+        | "PageUp"
+        | "PageDown"
+        | "Delete"
+        | "Insert"
+        | "F1"
+        | "F2"
+        | "F3"
+        | "F4"
+        | "F5"
+        | "F6"
+        | "F7"
+        | "F8"
+        | "F9"
+        | "F10"
+        | "F11"
+        | "F12"
+        | "F13"
+        | "F14"
+        | "F15"
+        | "F16"
+        | "F17"
+        | "F18"
+        | "F19"
+        | "F20" => CG_EVENT_FLAG_MASK_SECONDARY_FN,
+        "Numpad0"
+        | "Numpad1"
+        | "Numpad2"
+        | "Numpad3"
+        | "Numpad4"
+        | "Numpad5"
+        | "Numpad6"
+        | "Numpad7"
+        | "Numpad8"
+        | "Numpad9"
+        | "NumpadDecimal"
+        | "NumpadEnter"
+        | "NumpadAdd"
+        | "NumpadSubtract"
+        | "NumpadMultiply"
+        | "NumpadDivide"
+        | "NumpadEqual"
+        | "NumpadComma" => CG_EVENT_FLAG_MASK_NUMERIC_PAD,
+        _ => 0,
+    }
+}
+
+/// Realistic key-down/up dwell duration for synthesized OS shortcut chords (`special()`),
+/// preventing Dock (macOS `Cmd+Tab`) and DWM (Windows `Alt+Tab`) from dropping 0 ms bursts.
+pub const SPECIAL_CHORD_DWELL: Duration = Duration::from_millis(25);
+pub const SPECIAL_MODIFIER_SETTLE: Duration = Duration::from_millis(12);
 
 pub fn macos_accessibility_permitted() -> bool {
     #[cfg(target_os = "macos")]
@@ -251,23 +324,39 @@ impl MacModifierFlags {
     }
 
     pub const fn flags(&self) -> u64 {
-        let mut out = 0u64;
+        let mut out = CG_EVENT_FLAG_MASK_NON_COALESCED;
         if self.caps_lock {
             out |= CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
         }
-        if (self.held_mask & (Self::SHIFT_LEFT | Self::SHIFT_RIGHT)) != 0 {
-            out |= CG_EVENT_FLAG_MASK_SHIFT;
+        if (self.held_mask & Self::SHIFT_LEFT) != 0 {
+            out |= CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICE_LSHIFT_KEY_MASK;
         }
-        if (self.held_mask & (Self::CONTROL_LEFT | Self::CONTROL_RIGHT)) != 0 {
-            out |= CG_EVENT_FLAG_MASK_CONTROL;
+        if (self.held_mask & Self::SHIFT_RIGHT) != 0 {
+            out |= CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICE_RSHIFT_KEY_MASK;
         }
-        if (self.held_mask & (Self::ALT_LEFT | Self::ALT_RIGHT)) != 0 {
-            out |= CG_EVENT_FLAG_MASK_ALTERNATE;
+        if (self.held_mask & Self::CONTROL_LEFT) != 0 {
+            out |= CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICE_LCTL_KEY_MASK;
         }
-        if (self.held_mask & (Self::META_LEFT | Self::META_RIGHT)) != 0 {
-            out |= CG_EVENT_FLAG_MASK_COMMAND;
+        if (self.held_mask & Self::CONTROL_RIGHT) != 0 {
+            out |= CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICE_RCTL_KEY_MASK;
+        }
+        if (self.held_mask & Self::ALT_LEFT) != 0 {
+            out |= CG_EVENT_FLAG_MASK_ALTERNATE | NX_DEVICE_LALT_KEY_MASK;
+        }
+        if (self.held_mask & Self::ALT_RIGHT) != 0 {
+            out |= CG_EVENT_FLAG_MASK_ALTERNATE | NX_DEVICE_RALT_KEY_MASK;
+        }
+        if (self.held_mask & Self::META_LEFT) != 0 {
+            out |= CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICE_LCMD_KEY_MASK;
+        }
+        if (self.held_mask & Self::META_RIGHT) != 0 {
+            out |= CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICE_RCMD_KEY_MASK;
         }
         out
+    }
+
+    pub fn flags_for_key(&self, code: &str) -> u64 {
+        self.flags() | macos_extra_key_flags(code)
     }
 
     pub fn reset(&mut self) {
@@ -391,12 +480,11 @@ pub trait InputBackend: Send + Sync {
 
     fn special(&self, action: SpecialAction) {
         let chord = special_action_chord(Platform::current(), action);
-        for &code in chord {
-            self.key(code, true);
-        }
-        for &code in chord.iter().rev() {
-            self.key(code, false);
-        }
+        emit_paced_special_chord(
+            chord,
+            |code, down| self.key(code, down),
+            std::thread::sleep,
+        );
     }
 
     /// Resets transient lock-key / modifier state on session reset or full release.
@@ -407,6 +495,40 @@ pub trait InputBackend: Send + Sync {
 
     /// Resets all cached backend modifier/button/click state when no active sessions remain.
     fn reset_state(&self) {}
+}
+
+/// Emits a `SpecialAction` key chord with realistic modifier settle and key-down dwell pacing
+/// so OS switchers (macOS Dock `Cmd+Tab`, Windows DWM `Alt+Tab`, Spotlight) reliably commit.
+pub fn emit_paced_special_chord<FKey, FSleep>(
+    chord: &[&str],
+    mut emit_key: FKey,
+    mut sleep: FSleep,
+) where
+    FKey: FnMut(&str, bool),
+    FSleep: FnMut(Duration),
+{
+    if chord.is_empty() {
+        return;
+    }
+    if chord.len() == 1 {
+        emit_key(chord[0], true);
+        sleep(SPECIAL_CHORD_DWELL);
+        emit_key(chord[0], false);
+        return;
+    }
+    let (modifiers, primary) = chord.split_at(chord.len() - 1);
+    let primary_code = primary[0];
+    for &code in modifiers {
+        emit_key(code, true);
+    }
+    sleep(SPECIAL_MODIFIER_SETTLE);
+    emit_key(primary_code, true);
+    sleep(SPECIAL_CHORD_DWELL);
+    emit_key(primary_code, false);
+    sleep(SPECIAL_MODIFIER_SETTLE);
+    for &code in modifiers.iter().rev() {
+        emit_key(code, false);
+    }
 }
 
 pub fn clamp_point_to_bounds(x: i32, y: i32, bounds: DisplayBounds) -> (i32, i32) {
@@ -836,19 +958,33 @@ mod tests {
     #[test]
     fn mac_modifier_flags_tracks_left_right_symmetry_and_shortcuts() {
         let mut mods = MacModifierFlags::new();
-        assert_eq!(mods.flags(), 0);
+        assert_eq!(mods.flags(), CG_EVENT_FLAG_MASK_NON_COALESCED);
 
-        // Holding both ShiftLeft and ShiftRight, then releasing ShiftLeft preserves Shift mask
-        assert_eq!(mods.update("ShiftLeft", true), CG_EVENT_FLAG_MASK_SHIFT);
-        assert_eq!(mods.update("ShiftRight", true), CG_EVENT_FLAG_MASK_SHIFT);
-        assert_eq!(mods.update("ShiftLeft", false), CG_EVENT_FLAG_MASK_SHIFT);
-        assert_eq!(mods.update("ShiftRight", false), 0);
+        // Holding both ShiftLeft and ShiftRight preserves Shift + per-side device masks
+        assert_eq!(
+            mods.update("ShiftLeft", true),
+            CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICE_LSHIFT_KEY_MASK
+        );
+        assert_eq!(
+            mods.update("ShiftRight", true),
+            CG_EVENT_FLAG_MASK_NON_COALESCED
+                | CG_EVENT_FLAG_MASK_SHIFT
+                | NX_DEVICE_LSHIFT_KEY_MASK
+                | NX_DEVICE_RSHIFT_KEY_MASK
+        );
+        assert_eq!(
+            mods.update("ShiftLeft", false),
+            CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICE_RSHIFT_KEY_MASK
+        );
+        assert_eq!(mods.update("ShiftRight", false), CG_EVENT_FLAG_MASK_NON_COALESCED);
 
-        // Cmd+C sequence: MetaLeft down -> KeyC down/up keeps Command flag -> MetaLeft up clears it
-        assert_eq!(mods.update("MetaLeft", true), CG_EVENT_FLAG_MASK_COMMAND);
-        assert_eq!(mods.update("KeyC", true), CG_EVENT_FLAG_MASK_COMMAND);
-        assert_eq!(mods.update("KeyC", false), CG_EVENT_FLAG_MASK_COMMAND);
-        assert_eq!(mods.update("MetaLeft", false), 0);
+        // Cmd+C sequence: MetaLeft down -> KeyC down/up keeps Command + left device flag -> MetaLeft up clears it
+        let cmd_left =
+            CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICE_LCMD_KEY_MASK;
+        assert_eq!(mods.update("MetaLeft", true), cmd_left);
+        assert_eq!(mods.update("KeyC", true), cmd_left);
+        assert_eq!(mods.update("KeyC", false), cmd_left);
+        assert_eq!(mods.update("MetaLeft", false), CG_EVENT_FLAG_MASK_NON_COALESCED);
 
         // Shift+Alt+Control+Command combined and reset()
         mods.update("ShiftLeft", true);
@@ -857,28 +993,103 @@ mod tests {
         mods.update("MetaRight", true);
         assert_eq!(
             mods.flags(),
-            CG_EVENT_FLAG_MASK_SHIFT
+            CG_EVENT_FLAG_MASK_NON_COALESCED
+                | CG_EVENT_FLAG_MASK_SHIFT
+                | NX_DEVICE_LSHIFT_KEY_MASK
                 | CG_EVENT_FLAG_MASK_CONTROL
+                | NX_DEVICE_RCTL_KEY_MASK
                 | CG_EVENT_FLAG_MASK_ALTERNATE
+                | NX_DEVICE_LALT_KEY_MASK
                 | CG_EVENT_FLAG_MASK_COMMAND
+                | NX_DEVICE_RCMD_KEY_MASK
         );
         mods.reset();
-        assert_eq!(mods.flags(), 0);
+        assert_eq!(mods.flags(), CG_EVENT_FLAG_MASK_NON_COALESCED);
+
+        // Arrow keys include NumericPad + SecondaryFn (critical for macOS Ctrl+Arrow Mission Control / Spaces)
+        mods.update("ControlLeft", true);
+        for arrow in ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"] {
+            assert_eq!(
+                mods.flags_for_key(arrow),
+                CG_EVENT_FLAG_MASK_NON_COALESCED
+                    | CG_EVENT_FLAG_MASK_CONTROL
+                    | NX_DEVICE_LCTL_KEY_MASK
+                    | CG_EVENT_FLAG_MASK_NUMERIC_PAD
+                    | CG_EVENT_FLAG_MASK_SECONDARY_FN,
+                "{arrow} must carry NumericPad | SecondaryFn flags"
+            );
+        }
+        // Function & nav keys include SecondaryFn; Numpad keys include NumericPad; regular keys add neither
+        mods.reset();
+        for fk in ["F1", "F11", "F12", "F20", "Home", "End", "PageUp", "PageDown", "Delete"] {
+            assert_eq!(
+                mods.flags_for_key(fk),
+                CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_SECONDARY_FN
+            );
+        }
+        assert_eq!(
+            mods.flags_for_key("Numpad5"),
+            CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_NUMERIC_PAD
+        );
+        assert_eq!(mods.flags_for_key("Tab"), CG_EVENT_FLAG_MASK_NON_COALESCED);
 
         // CapsLock toggles alpha-shift flag on key-down and clears on second key-down or reset
         assert_eq!(
             mods.update("CapsLock", true),
-            CG_EVENT_FLAG_MASK_ALPHA_SHIFT
+            CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_ALPHA_SHIFT
         );
         assert_eq!(
             mods.update("CapsLock", false),
-            CG_EVENT_FLAG_MASK_ALPHA_SHIFT
+            CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_ALPHA_SHIFT
         );
-        assert_eq!(mods.update("CapsLock", true), 0);
-        assert_eq!(mods.update("CapsLock", false), 0);
+        assert_eq!(mods.update("CapsLock", true), CG_EVENT_FLAG_MASK_NON_COALESCED);
+        assert_eq!(mods.update("CapsLock", false), CG_EVENT_FLAG_MASK_NON_COALESCED);
         assert!(is_macos_modifier_code("CapsLock"));
         assert!(is_macos_modifier_code("MetaLeft"));
         assert!(!is_macos_modifier_code("KeyA"));
+    }
+
+    #[test]
+    fn emit_paced_special_chord_applies_nonzero_dwell_and_preserves_order() {
+        let mut events: Vec<(String, bool)> = Vec::new();
+        let mut sleeps: Vec<Duration> = Vec::new();
+        emit_paced_special_chord(
+            &["MetaLeft", "Tab"],
+            |code, down| events.push((code.to_string(), down)),
+            |d| sleeps.push(d),
+        );
+        assert_eq!(
+            events,
+            vec![
+                ("MetaLeft".to_string(), true),
+                ("Tab".to_string(), true),
+                ("Tab".to_string(), false),
+                ("MetaLeft".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            sleeps,
+            vec![
+                SPECIAL_MODIFIER_SETTLE,
+                SPECIAL_CHORD_DWELL,
+                SPECIAL_MODIFIER_SETTLE,
+            ]
+        );
+        assert!(SPECIAL_CHORD_DWELL >= Duration::from_millis(20));
+
+        // Single-key chord (e.g. Win or F11) also holds for SPECIAL_CHORD_DWELL
+        events.clear();
+        sleeps.clear();
+        emit_paced_special_chord(
+            &["MetaLeft"],
+            |code, down| events.push((code.to_string(), down)),
+            |d| sleeps.push(d),
+        );
+        assert_eq!(
+            events,
+            vec![("MetaLeft".to_string(), true), ("MetaLeft".to_string(), false)]
+        );
+        assert_eq!(sleeps, vec![SPECIAL_CHORD_DWELL]);
     }
 
     #[test]

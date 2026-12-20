@@ -14,6 +14,7 @@ import {
   type OutputScalePermille,
   type QualitySettings,
   type ScaleMode,
+  type ShortcutGrabState,
   type TouchMode,
   type VirtualDisplayClarity,
   type VirtualDisplayPreset,
@@ -215,6 +216,19 @@ export function ViewerPage({
   const [fullscreen, setFullscreen] = useState(false);
   const [gameMode, setGameMode] = useState(false);
   const [swapCmdCtrl, setSwapCmdCtrl] = useState(false);
+  const [shortcutGrabEnabled, setShortcutGrabEnabled] = useState(true);
+  const [shortcutGrabState, setShortcutGrabState] = useState<ShortcutGrabState | null>(() =>
+    adapter.kind === "desktop" && (adapter.platform === "macos" || adapter.platform === "windows")
+      ? {
+          active: false,
+          enabled: true,
+          pausedByEscape: false,
+          permissionMissing: false,
+          platformSupported: true,
+        }
+      : null,
+  );
+  const [localModalInputFocused, setLocalModalInputFocused] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [keyboardOcclusionPx, setKeyboardOcclusionPx] = useState(0);
   const [focusCaretTarget, setFocusCaretTarget] = useState<{ x: number; y: number; seq: number } | null>(null);
@@ -366,6 +380,7 @@ export function ViewerPage({
     const nextScale: OutputScalePermille = explicitScale === 500 ? 500 : 1000;
     setOutputScalePermille(nextScale);
     setShowStats(session.settings.viewer.showStats);
+    setShortcutGrabEnabled(session.settings.viewer.shortcutGrabEnabled ?? true);
     setQuality(session.settings.quality);
     if (session.peer && session.peerState === "connected") {
       const prev = lastPushedQualityRef.current;
@@ -1458,6 +1473,65 @@ export function ViewerPage({
     releaseStickyRef.current?.();
   }, [isMacHost, sendInput]);
 
+  const shortcutCaptureEligible =
+    adapter.kind === "desktop" &&
+    canControl &&
+    isActiveForeground &&
+    !isClosed &&
+    !session.auth &&
+    !effectiveTerminalOpen &&
+    !lockOverlayBlocking &&
+    !anyLocalOverlayOpen &&
+    !localModalInputFocused;
+
+  // Track local modal/drawer input focus so native shortcut grab pauses while typing in local controls.
+  useEffect(() => {
+    if (adapter.kind !== "desktop" || typeof document === "undefined") return;
+    const syncLocalModalFocus = (target: EventTarget | null) => {
+      setLocalModalInputFocused(isLocalModalInputTarget(target));
+    };
+    syncLocalModalFocus(document.activeElement);
+    const onFocusIn = (e: FocusEvent) => {
+      syncLocalModalFocus(e.target ?? document.activeElement);
+    };
+    const onFocusOut = (e: FocusEvent) => {
+      syncLocalModalFocus(e.relatedTarget);
+    };
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("focusout", onFocusOut);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("focusout", onFocusOut);
+    };
+  }, [adapter.kind]);
+
+  // Subscribe to native desktop shortcut-grab state pushes (active, escape-paused, permission missing).
+  useEffect(() => {
+    if (adapter.kind !== "desktop" || typeof adapter.onShortcutGrabState !== "function") return;
+    return adapter.onShortcutGrabState((next) => {
+      setShortcutGrabState(next);
+    });
+  }, [adapter]);
+
+  // Sync enabled + captureEligible to native desktop shell whenever eligibility or preference changes.
+  useEffect(() => {
+    if (adapter.kind !== "desktop" || typeof adapter.setShortcutGrabState !== "function") return;
+    void adapter
+      .setShortcutGrabState({
+        enabled: shortcutGrabEnabled,
+        captureEligible: shortcutCaptureEligible,
+      })
+      .catch(() => {});
+  }, [adapter, shortcutGrabEnabled, shortcutCaptureEligible]);
+
+  // Always release native shortcut grab cleanly on Viewer unmount.
+  useEffect(() => {
+    if (adapter.kind !== "desktop" || typeof adapter.setShortcutGrabState !== "function") return;
+    return () => {
+      void adapter.setShortcutGrabState?.({ captureEligible: false }).catch(() => {});
+    };
+  }, [adapter]);
+
   useKeyboardCapture({
     active: canControl && isActiveForeground && !session.auth && !effectiveTerminalOpen && !lockOverlayBlocking,
     send: sendInput,
@@ -1549,10 +1623,40 @@ export function ViewerPage({
       touchMode: TouchMode;
       keyboardPopupMode: KeyboardPopupMode;
       outputScalePermille: OutputScalePermille;
+      shortcutGrabEnabled: boolean;
     }>,
   ) => {
     if (!session.settings) return;
     void adapter.updateSettings({ viewer: { ...session.settings.viewer, ...patch } }).catch(() => {});
+  };
+
+  const handleToggleShortcutGrab = () => {
+    if (shortcutGrabState?.pausedByEscape) {
+      setShortcutGrabEnabled(true);
+      persistViewerPatch({ shortcutGrabEnabled: true });
+      void adapter
+        .setShortcutGrabState?.({
+          enabled: true,
+          captureEligible: shortcutCaptureEligible,
+          pausedByEscape: false,
+        })
+        .catch(() => {});
+      return;
+    }
+    const next = !shortcutGrabEnabled;
+    setShortcutGrabEnabled(next);
+    persistViewerPatch({ shortcutGrabEnabled: next });
+    void adapter
+      .setShortcutGrabState?.({
+        enabled: next,
+        captureEligible: shortcutCaptureEligible,
+        pausedByEscape: false,
+      })
+      .catch(() => {});
+  };
+
+  const handleOpenShortcutGrabPermission = () => {
+    void adapter.host?.openOsPermissionSettings("accessibility").catch(() => {});
   };
 
   const handleOutputScalePermille = (next: OutputScalePermille) => {
@@ -2295,6 +2399,7 @@ export function ViewerPage({
             ) : (
               <ViewerToolbar
                 adapterKind={adapter.kind}
+                clientPlatform={adapter.platform}
                 canControl={canControl}
                 hostPlatform={hostPlatform}
                 displays={session.displays}
@@ -2328,6 +2433,9 @@ export function ViewerPage({
                 capturingScreenshot={capturingScreenshot}
                 activeTransfersCount={activeTransfersCount}
                 swapCmdCtrl={swapCmdCtrl}
+                shortcutGrabState={shortcutGrabState}
+                onToggleShortcutGrab={handleToggleShortcutGrab}
+                onOpenShortcutGrabPermission={handleOpenShortcutGrabPermission}
                 onCycleDisplay={handleCycleDisplay}
                 onToggleVirtualDisplay={handleToggleVirtualDisplay}
                 onConfigureVirtualDisplay={handleConfigureVirtualDisplay}

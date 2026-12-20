@@ -113,6 +113,7 @@ describe("createBrowserAdapter (Serverless Direct P2P)", () => {
       touchMode: "touchpad",
       keyboardPopupMode: "auto",
       outputScalePermille: 1000,
+      shortcutGrabEnabled: true,
     });
 
     const seen: string[] = [];
@@ -148,6 +149,7 @@ describe("createBrowserAdapter (Serverless Direct P2P)", () => {
       touchMode: "touchpad",
       keyboardPopupMode: "auto",
       outputScalePermille: 1000,
+      shortcutGrabEnabled: true,
     });
 
     // Invalid persisted closeBehavior falls back to default "ask"

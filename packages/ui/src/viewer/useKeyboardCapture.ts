@@ -148,22 +148,132 @@ function shouldIgnoreKeyEvent(e: Pick<KeyboardEvent, "target" | "key" | "code" |
   return false;
 }
 
+export interface NativeModifierSnapshot {
+  readonly shift?: boolean;
+  readonly ctrl?: boolean;
+  readonly alt?: boolean;
+  readonly meta?: boolean;
+  readonly shiftRight?: boolean;
+  readonly ctrlRight?: boolean;
+  readonly altRight?: boolean;
+  readonly metaRight?: boolean;
+}
+
+export type NativeKeyEventPayload =
+  | { readonly type: "kd"; readonly code: string; readonly repeat?: boolean; readonly mods?: NativeModifierSnapshot }
+  | { readonly type: "ku"; readonly code: string; readonly mods?: NativeModifierSnapshot }
+  | { readonly type: "reset" };
+
+export function parseNativeKeyPayload(raw: unknown): NativeKeyEventPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "reset") return { type: "reset" };
+  if (obj.type !== "kd" && obj.type !== "ku") return null;
+  if (typeof obj.code !== "string" || !obj.code) return null;
+  const rawMods = obj.mods;
+  const mods: NativeModifierSnapshot | undefined =
+    rawMods && typeof rawMods === "object"
+      ? {
+          shift: Boolean((rawMods as Record<string, unknown>).shift),
+          ctrl: Boolean((rawMods as Record<string, unknown>).ctrl),
+          alt: Boolean((rawMods as Record<string, unknown>).alt),
+          meta: Boolean((rawMods as Record<string, unknown>).meta),
+          shiftRight: Boolean((rawMods as Record<string, unknown>).shiftRight),
+          ctrlRight: Boolean((rawMods as Record<string, unknown>).ctrlRight),
+          altRight: Boolean((rawMods as Record<string, unknown>).altRight),
+          metaRight: Boolean((rawMods as Record<string, unknown>).metaRight),
+        }
+      : undefined;
+  if (obj.type === "kd") {
+    return {
+      type: "kd",
+      code: obj.code,
+      repeat: Boolean(obj.repeat),
+      ...(mods ? { mods } : {}),
+    };
+  }
+  return {
+    type: "ku",
+    code: obj.code,
+    ...(mods ? { mods } : {}),
+  };
+}
+
 export interface HardwareKeyTracker {
   readonly pressFromEvent: (e: Pick<KeyboardEvent, "code" | "key" | "location" | "metaKey" | "repeat">, swapCmdCtrl: boolean) => string;
   readonly releaseFromEvent: (e: Pick<KeyboardEvent, "code" | "key" | "location">, swapCmdCtrl: boolean) => boolean;
+  readonly handleNativeKey: (evt: NativeKeyEventPayload, swapCmdCtrl: boolean) => boolean;
   readonly releaseAll: (emitReset?: boolean) => void;
   readonly hasPressed: () => boolean;
 }
 
-export function createHardwareKeyTracker(send: (e: InputEvent) => void): HardwareKeyTracker {
+const NATIVE_DOM_DEDUP_MS = 80;
+
+export function createHardwareKeyTracker(
+  send: (e: InputEvent) => void,
+  now: () => number = () => Date.now(),
+): HardwareKeyTracker {
   const pressed = new Set<string>();
   const rawMetaPressed = new Set<string>();
+  const nativeRecentDown = new Map<string, number>();
+
+  const consumeRecentNativeDown = (rawCode: string): boolean => {
+    const ts = nativeRecentDown.get(rawCode);
+    if (ts === undefined) return false;
+    nativeRecentDown.delete(rawCode);
+    return now() - ts <= NATIVE_DOM_DEDUP_MS;
+  };
+
+  const synthesizeMissingModifier = (
+    leftRaw: string,
+    rightRaw: string,
+    preferRight: boolean | undefined,
+    evtRawCode: string,
+    swapCmdCtrl: boolean,
+  ) => {
+    if (evtRawCode === leftRaw || evtRawCode === rightRaw) return;
+    const mappedLeft = mapKeyCode(leftRaw, swapCmdCtrl);
+    const mappedRight = mapKeyCode(rightRaw, swapCmdCtrl);
+    if (pressed.has(mappedLeft) || pressed.has(mappedRight)) return;
+    const rawMod = preferRight ? rightRaw : leftRaw;
+    const mappedMod = mapKeyCode(rawMod, swapCmdCtrl);
+    if (rawMod === "MetaLeft" || rawMod === "MetaRight") rawMetaPressed.add(rawMod);
+    pressed.add(mappedMod);
+    nativeRecentDown.set(rawMod, now());
+    send({ t: "kd", code: mappedMod });
+  };
+
+  const releaseCode = (rawCode: string, swapCmdCtrl: boolean): boolean => {
+    if (!rawCode) return false;
+    const isRawMeta = rawCode === "MetaLeft" || rawCode === "MetaRight";
+    if (isRawMeta) rawMetaPressed.delete(rawCode);
+    const code = mapKeyCode(rawCode, swapCmdCtrl);
+    const released = pressed.delete(code);
+    if (released) send({ t: "ku", code });
+    const isMappedMeta = code === "MetaLeft" || code === "MetaRight";
+    if (
+      (isRawMeta && rawMetaPressed.size === 0) ||
+      (isMappedMeta && !pressed.has("MetaLeft") && !pressed.has("MetaRight"))
+    ) {
+      for (const stuck of [...pressed]) {
+        if (!MODIFIER_CODES.has(stuck)) {
+          pressed.delete(stuck);
+          send({ t: "ku", code: stuck });
+        }
+      }
+    }
+    return released;
+  };
+
   return {
     pressFromEvent(e, swapCmdCtrl) {
       const rawCode = resolveKeyCode(e);
       if (!rawCode) return "";
-      if (rawCode === "MetaLeft" || rawCode === "MetaRight") rawMetaPressed.add(rawCode);
       const code = mapKeyCode(rawCode, swapCmdCtrl);
+      if (!e.repeat && pressed.has(code) && consumeRecentNativeDown(rawCode)) {
+        return code;
+      }
+      if (rawCode === "MetaLeft" || rawCode === "MetaRight") rawMetaPressed.add(rawCode);
       if (e.metaKey && !e.repeat && !MODIFIER_CODES.has(code) && pressed.has(code)) send({ t: "ku", code });
       pressed.add(code);
       send({ t: "kd", code });
@@ -171,27 +281,41 @@ export function createHardwareKeyTracker(send: (e: InputEvent) => void): Hardwar
     },
     releaseFromEvent(e, swapCmdCtrl) {
       const rawCode = resolveKeyCode(e);
-      if (!rawCode) return false;
-      const isRawMeta = rawCode === "MetaLeft" || rawCode === "MetaRight";
-      if (isRawMeta) rawMetaPressed.delete(rawCode);
-      const code = mapKeyCode(rawCode, swapCmdCtrl);
-      const released = pressed.delete(code);
-      if (released) send({ t: "ku", code });
-      const isMappedMeta = code === "MetaLeft" || code === "MetaRight";
-      if (
-        (isRawMeta && rawMetaPressed.size === 0) ||
-        (isMappedMeta && !pressed.has("MetaLeft") && !pressed.has("MetaRight"))
-      ) {
-        for (const stuck of [...pressed]) {
-          if (!MODIFIER_CODES.has(stuck)) {
-            pressed.delete(stuck);
-            send({ t: "ku", code: stuck });
-          }
-        }
+      return releaseCode(rawCode, swapCmdCtrl);
+    },
+    handleNativeKey(evt, swapCmdCtrl) {
+      if (evt.type === "reset") {
+        pressed.clear();
+        rawMetaPressed.clear();
+        nativeRecentDown.clear();
+        send({ t: "reset" });
+        return false;
       }
-      return released;
+      const rawCode = evt.code;
+      if (!rawCode) return false;
+      if (evt.type === "ku") {
+        nativeRecentDown.delete(rawCode);
+        return releaseCode(rawCode, swapCmdCtrl);
+      }
+      const mods = evt.mods;
+      if (mods) {
+        if (mods.meta) synthesizeMissingModifier("MetaLeft", "MetaRight", mods.metaRight, rawCode, swapCmdCtrl);
+        if (mods.ctrl) synthesizeMissingModifier("ControlLeft", "ControlRight", mods.ctrlRight, rawCode, swapCmdCtrl);
+        if (mods.alt) synthesizeMissingModifier("AltLeft", "AltRight", mods.altRight, rawCode, swapCmdCtrl);
+        if (mods.shift) synthesizeMissingModifier("ShiftLeft", "ShiftRight", mods.shiftRight, rawCode, swapCmdCtrl);
+      }
+      if (rawCode === "MetaLeft" || rawCode === "MetaRight") rawMetaPressed.add(rawCode);
+      const code = mapKeyCode(rawCode, swapCmdCtrl);
+      if (!evt.repeat && !MODIFIER_CODES.has(code) && pressed.has(code)) {
+        send({ t: "ku", code });
+      }
+      pressed.add(code);
+      if (!evt.repeat) nativeRecentDown.set(rawCode, now());
+      send({ t: "kd", code });
+      return false;
     },
     releaseAll(emitReset = false) {
+      nativeRecentDown.clear();
       if (emitReset) {
         pressed.clear();
         rawMetaPressed.clear();
@@ -305,6 +429,32 @@ export function useKeyboardCapture(
         e.target.value = "";
       }
     };
+    const dispatchNativeKey = (raw: unknown) => {
+      const parsed = parseNativeKeyPayload(raw);
+      if (!parsed) return;
+      if (parsed.type === "reset") {
+        tracker.handleNativeKey(parsed, swapCmdCtrl);
+        return;
+      }
+      if (tracker.handleNativeKey(parsed, swapCmdCtrl)) {
+        afterKeyRef.current?.();
+      }
+    };
+    const nativeBridge = (
+      window as unknown as {
+        __IWR_NATIVE__?: {
+          onEvent?: (cb: (evt: { event: string; payload: unknown }) => void) => () => void;
+        };
+      }
+    ).__IWR_NATIVE__;
+    const offNative = nativeBridge?.onEvent?.(({ event, payload }) => {
+      if (event === "viewer:native-key") {
+        dispatchNativeKey(payload);
+      }
+    });
+    const onNativeCustomKey = (ev: Event) => {
+      dispatchNativeKey((ev as CustomEvent).detail);
+    };
     const onBlur = () => releaseAll();
     const onVisibility = () => {
       if (document.visibilityState === "hidden") releaseAll();
@@ -312,14 +462,17 @@ export function useKeyboardCapture(
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("compositionend", onCompositionEnd);
+    window.addEventListener("iwr:native-key", onNativeCustomKey);
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("compositionend", onCompositionEnd);
+      window.removeEventListener("iwr:native-key", onNativeCustomKey);
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibility);
+      offNative?.();
       if (tracker.hasPressed()) sendRef.current({ t: "reset" });
     };
   }, [active, swapCmdCtrl]);

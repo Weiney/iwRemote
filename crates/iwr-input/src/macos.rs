@@ -491,11 +491,11 @@ impl InputBackend for MacosInputBackend {
         if code == "CapsLock" && down {
             let _ = self.caps_lock_toggled.fetch_nand(true, Ordering::AcqRel);
         }
-        let flags = self
-            .modifiers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .update(code, down);
+        let flags = {
+            let mut mods = self.modifiers.lock().unwrap_or_else(|e| e.into_inner());
+            mods.update(code, down);
+            mods.flags_for_key(code)
+        };
         unsafe {
             let ev = CGEventCreateKeyboardEvent(self.source.as_ptr(), vk, down);
             if !ev.is_null() {
@@ -724,28 +724,50 @@ pub fn type_password_for_unlock(password: &str) {
 mod tests {
     use super::*;
     use crate::{
-        CG_EVENT_FLAG_MASK_ALPHA_SHIFT, CG_EVENT_FLAG_MASK_COMMAND, CG_EVENT_FLAG_MASK_SHIFT,
+        CG_EVENT_FLAG_MASK_ALPHA_SHIFT, CG_EVENT_FLAG_MASK_COMMAND,
+        CG_EVENT_FLAG_MASK_NON_COALESCED, CG_EVENT_FLAG_MASK_SHIFT, NX_DEVICE_LCMD_KEY_MASK,
+        NX_DEVICE_LSHIFT_KEY_MASK,
     };
 
     #[test]
     fn macos_modifier_flags_and_wheel_scale_match_expected_transitions() {
         let mut mods = MacModifierFlags::new();
-        assert_eq!(mods.update("MetaLeft", true), CG_EVENT_FLAG_MASK_COMMAND);
+        assert_eq!(
+            mods.update("MetaLeft", true),
+            CG_EVENT_FLAG_MASK_NON_COALESCED
+                | CG_EVENT_FLAG_MASK_COMMAND
+                | NX_DEVICE_LCMD_KEY_MASK
+        );
         assert_eq!(
             mods.update("ShiftLeft", true),
-            CG_EVENT_FLAG_MASK_COMMAND | CG_EVENT_FLAG_MASK_SHIFT
+            CG_EVENT_FLAG_MASK_NON_COALESCED
+                | CG_EVENT_FLAG_MASK_COMMAND
+                | NX_DEVICE_LCMD_KEY_MASK
+                | CG_EVENT_FLAG_MASK_SHIFT
+                | NX_DEVICE_LSHIFT_KEY_MASK
         );
-        assert_eq!(mods.update("MetaLeft", false), CG_EVENT_FLAG_MASK_SHIFT);
-        assert_eq!(mods.update("ShiftLeft", false), 0);
+        assert_eq!(
+            mods.update("MetaLeft", false),
+            CG_EVENT_FLAG_MASK_NON_COALESCED
+                | CG_EVENT_FLAG_MASK_SHIFT
+                | NX_DEVICE_LSHIFT_KEY_MASK
+        );
+        assert_eq!(
+            mods.update("ShiftLeft", false),
+            CG_EVENT_FLAG_MASK_NON_COALESCED
+        );
         assert_eq!(
             mods.update("CapsLock", true),
-            CG_EVENT_FLAG_MASK_ALPHA_SHIFT
+            CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_ALPHA_SHIFT
         );
         assert_eq!(
             mods.update("CapsLock", false),
-            CG_EVENT_FLAG_MASK_ALPHA_SHIFT
+            CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_ALPHA_SHIFT
         );
-        assert_eq!(mods.update("CapsLock", true), 0);
+        assert_eq!(
+            mods.update("CapsLock", true),
+            CG_EVENT_FLAG_MASK_NON_COALESCED
+        );
 
         for code in [
             "ShiftLeft",
@@ -815,31 +837,23 @@ mod tests {
     #[test]
     fn macos_backend_reset_clears_caps_lock_on_session_reset_and_release_all() {
         let backend = std::sync::Arc::new(MacosInputBackend::new());
+        let caps = CG_EVENT_FLAG_MASK_NON_COALESCED | CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
+        let shift_l = CG_EVENT_FLAG_MASK_NON_COALESCED
+            | CG_EVENT_FLAG_MASK_SHIFT
+            | NX_DEVICE_LSHIFT_KEY_MASK;
         {
             let mut mods = backend.modifiers.lock().unwrap();
-            assert_eq!(
-                mods.update("CapsLock", true),
-                CG_EVENT_FLAG_MASK_ALPHA_SHIFT
-            );
-            assert_eq!(
-                mods.update("ShiftLeft", true),
-                CG_EVENT_FLAG_MASK_ALPHA_SHIFT | CG_EVENT_FLAG_MASK_SHIFT
-            );
+            assert_eq!(mods.update("CapsLock", true), caps);
+            assert_eq!(mods.update("ShiftLeft", true), caps | shift_l);
         }
-        assert_eq!(
-            backend.current_flags(),
-            CG_EVENT_FLAG_MASK_ALPHA_SHIFT | CG_EVENT_FLAG_MASK_SHIFT
-        );
+        assert_eq!(backend.current_flags(), caps | shift_l);
 
         backend.reset_caps_lock();
-        assert_eq!(backend.current_flags(), CG_EVENT_FLAG_MASK_SHIFT);
+        assert_eq!(backend.current_flags(), shift_l);
 
         {
             let mut mods = backend.modifiers.lock().unwrap();
-            assert_eq!(
-                mods.update("CapsLock", true),
-                CG_EVENT_FLAG_MASK_ALPHA_SHIFT | CG_EVENT_FLAG_MASK_SHIFT
-            );
+            assert_eq!(mods.update("CapsLock", true), caps | shift_l);
         }
         let dispatcher = crate::TrackedInputDispatcher::new(backend.clone());
         dispatcher.inject(
@@ -848,16 +862,13 @@ mod tests {
             DisplayBounds::default(),
             &iwr_protocol::InputEvent::Reset,
         );
-        assert_eq!(backend.current_flags(), 0);
+        assert_eq!(backend.current_flags(), CG_EVENT_FLAG_MASK_NON_COALESCED);
 
         {
             let mut mods = backend.modifiers.lock().unwrap();
-            assert_eq!(
-                mods.update("CapsLock", true),
-                CG_EVENT_FLAG_MASK_ALPHA_SHIFT
-            );
+            assert_eq!(mods.update("CapsLock", true), caps);
         }
         dispatcher.release_all();
-        assert_eq!(backend.current_flags(), 0);
+        assert_eq!(backend.current_flags(), CG_EVENT_FLAG_MASK_NON_COALESCED);
     }
 }

@@ -1260,6 +1260,7 @@ dependencies = [
  "core-graphics",
  "ed25519-dalek",
  "iwr-host",
+ "iwr-input",
  "iwr-lan",
  "iwr-protocol",
  "libc",
