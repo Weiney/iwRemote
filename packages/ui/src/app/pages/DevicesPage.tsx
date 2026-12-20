@@ -18,16 +18,23 @@ import { useAdapter } from "../../shared/context";
 import { findMatchingBookEntry, resolvePeerDisplayName } from "../../shared/deviceIdentity";
 import { useT } from "../../shared/i18n";
 import { ModalPresence, SegmentedControl, type SegmentOption, usePresence } from "../../shared/primitives";
-import { Dialog, Field, IconButton, PlatformIcon } from "../components";
+import { Dialog, Field } from "../components";
 import { isValidFingerprint, shortFingerprint } from "../format";
 import { SettingsContext, useAddressBook, useLanPeers, useLoopGuard, useRecents } from "../hooks";
 import { loopGuardErrorKey, type LoopGuardBlockReason } from "../loopGuard";
 import { resolveSavedConnectionPassword } from "../savedPasswordAuth";
-import { MobileDeviceLiveBadge, MobileDeviceResumeButton } from "../MobileDeviceLiveBadge";
+import { MobileDeviceResumeButton } from "../MobileDeviceLiveBadge";
 import { useMobileSessions } from "../mobileSessionTypes";
 import { runMobileGatedConnect, useConnect } from "../useConnect";
 import { isBookEntryOnlineOnLan, useAutoLearnLanMacs, useWakeOnLan } from "../wol";
 import { primeRemoteAudioContext } from "../../viewer/useRemoteAudio";
+import {
+  DEVICES_NARROW_BREAKPOINT,
+  DEVICES_ULTRA_COMPACT_BREAKPOINT,
+  DeviceCardItem,
+  useViewportWidth,
+  type DeviceActionSpec,
+} from "./DeviceCard";
 
 type DeviceFilter = "all" | "lan" | "book" | "recents";
 
@@ -307,6 +314,14 @@ export function DevicesPage() {
   );
 
   const isMobile = adapter.kind === "mobile";
+  const viewportWidth = useViewportWidth();
+  const isNarrowViewport = viewportWidth < DEVICES_NARROW_BREAKPOINT;
+  const isUltraCompact = viewportWidth < DEVICES_ULTRA_COMPACT_BREAKPOINT;
+  const useUnifiedMobileCard = isMobile || isNarrowViewport;
+  const useOverflowMenu = isNarrowViewport;
+  const actionIconSize = isMobile ? 16 : isNarrowViewport ? 15 : 13;
+  const wakeInlineIconSize = isMobile ? 14 : 11;
+
   const showLan = filter === "all" || filter === "lan";
   const showBook = filter === "all" || filter === "book";
   const showRecents = filter === "all" || filter === "recents";
@@ -316,6 +331,10 @@ export function DevicesPage() {
   const suppressEmptyBookOnAll = isMobile && filter === "all" && !allEmpty && book.length === 0;
   const suppressEmptyRecentsOnAll = isMobile && filter === "all" && !allEmpty && recents.length === 0;
   const visibleCardCount = Number(hasLanCard) + Number(showBook && !suppressEmptyBookOnAll) + Number(showRecents && !suppressEmptyRecentsOnAll);
+
+  const lanHasItems = lanPeers.length > 0 && filteredLan.length > 0;
+  const bookHasItems = book.length > 0 && filteredBook.length > 0;
+  const recentsHasItems = recents.length > 0 && filteredRecents.length > 0;
 
   const lanSection = hasLanCard ? (
     isMobile && filter === "all" && !allEmpty && lanPeers.length === 0 ? (
@@ -342,7 +361,13 @@ export function DevicesPage() {
       </section>
     ) : (
       <section
-        className={visibleCardCount === 1 ? "iwr-card iwr-devices__card iwr-devices__card--tall" : "iwr-card iwr-devices__card"}
+        className={[
+          "iwr-card iwr-devices__card",
+          visibleCardCount === 1 ? "iwr-devices__card--tall" : "",
+          lanHasItems ? "iwr-devices__card--has-items" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
         aria-label={t("app.devices.lan")}
       >
         <div className="iwr-card__header iwr-devices__card-header">
@@ -404,109 +429,101 @@ export function DevicesPage() {
                 const peerMac = normalizeMacAddr(p.mac);
                 const peerGuard = getPeerGuardStatus(p.fingerprint);
                 const peerGuardTitle = peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined;
+
+                const bookmarkAction: DeviceActionSpec = {
+                  id: "bookmark",
+                  label: savedEntry ? t("app.devices.editBookmark") : t("app.devices.bookmark"),
+                  active: Boolean(savedEntry),
+                  icon: savedEntry ? <BookmarkCheck size={actionIconSize} /> : <Bookmark size={actionIconSize} />,
+                  onClick: () =>
+                    setEditing(
+                      savedEntry
+                        ? {
+                            mode: "edit",
+                            entry: savedEntry.mac || !peerMac ? savedEntry : { ...savedEntry, mac: peerMac },
+                          }
+                        : {
+                            mode: "add",
+                            initial: {
+                              alias: p.name,
+                              addr: primary,
+                              ...(altAddrs ? { altAddrs } : {}),
+                              fingerprint: p.fingerprint,
+                              ...(peerMac ? { mac: peerMac } : {}),
+                              platform: p.platform,
+                            },
+                          },
+                    ),
+                };
+                const fileAction: DeviceActionSpec = {
+                  id: "file",
+                  label: t("app.devices.connectFile"),
+                  disabled: busy,
+                  icon: <FolderOpen size={actionIconSize} />,
+                  onClick: () => void connectLan(p, false, "file"),
+                };
+                const terminalAction: DeviceActionSpec = {
+                  id: "terminal",
+                  label: t("app.devices.connectTerminal"),
+                  disabled: busy,
+                  icon: <Terminal size={actionIconSize} />,
+                  onClick: () => void connectLan(p, false, "terminal"),
+                };
+                const virtualAction: DeviceActionSpec = {
+                  id: "virtual",
+                  label: t("app.devices.connectVirtual"),
+                  title: peerGuardTitle,
+                  snug: true,
+                  disabled: busy || Boolean(peerGuard),
+                  icon: <MonitorSmartphone size={actionIconSize} />,
+                  onClick: () => void connectLan(p, true),
+                };
+                const primaryAction =
+                  isMobile && primaryLive ? (
+                    <MobileDeviceResumeButton
+                      session={primaryLive}
+                      className="iwr-m-connect-pill"
+                      disabled={busy}
+                      onResume={mobilePool.activateSession}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className={
+                        useUnifiedMobileCard
+                          ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill"
+                          : "iwr-btn iwr-btn--small iwr-btn--compact"
+                      }
+                      disabled={busy || Boolean(peerGuard)}
+                      title={peerGuardTitle}
+                      onClick={() => void connectLan(p)}
+                    >
+                      {t("common.connect")}
+                    </button>
+                  );
+
                 return (
-                  <li key={p.fingerprint} className="iwr-list__item">
-                    <div className="iwr-list__main iwr-list__main--static">
-                      <span className="iwr-device-avatar">
-                        <PlatformIcon platform={p.platform} size={isMobile ? 18 : 13} />
-                      </span>
-                      <div className="iwr-list__meta">
-                        <div className="iwr-list__name-row">
-                          <span className="iwr-list__name">{displayName}</span>
-                          {renderPeerGuardBadge(peerGuard)}
-                          <MobileDeviceLiveBadge sessions={liveList} />
-                        </div>
-                        <div className="iwr-list__sub-row">
-                          <span className="iwr-list__sub iwr-tabular">{primary}</span>
-                          <button
-                            type="button"
-                            className="iwr-list__fp--btn iwr-tabular"
-                            aria-label={`${t("app.devices.copyFingerprint")}: ${shortFingerprint(p.fingerprint)}`}
-                            title={t("app.devices.copyFingerprint")}
-                            onClick={() => copyFingerprint(p.fingerprint)}
-                          >
-                            <span className="iwr-list__fp-pill">{shortFingerprint(p.fingerprint)}</span>
-                          </button>
-                          {savedEntry?.note ? <span className="iwr-list__note">{savedEntry.note}</span> : null}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="iwr-list__actions">
-                      <IconButton
-                        label={savedEntry ? t("app.devices.editBookmark") : t("app.devices.bookmark")}
-                        className={
-                          savedEntry
-                            ? "iwr-icon-btn--compact iwr-icon-btn--saved"
-                            : "iwr-icon-btn--compact"
-                        }
-                        onClick={() =>
-                          setEditing(
-                            savedEntry
-                              ? {
-                                  mode: "edit",
-                                  entry: savedEntry.mac || !peerMac ? savedEntry : { ...savedEntry, mac: peerMac },
-                                }
-                              : {
-                                  mode: "add",
-                                  initial: {
-                                    alias: p.name,
-                                    addr: primary,
-                                    ...(altAddrs ? { altAddrs } : {}),
-                                    fingerprint: p.fingerprint,
-                                    ...(peerMac ? { mac: peerMac } : {}),
-                                    platform: p.platform,
-                                  },
-                                },
-                          )
-                        }
-                      >
-                        {savedEntry ? <BookmarkCheck size={isMobile ? 17 : 13} /> : <Bookmark size={isMobile ? 17 : 13} />}
-                      </IconButton>
-                      <IconButton
-                        label={t("app.devices.connectFile")}
-                        className="iwr-icon-btn--compact"
-                        disabled={busy}
-                        onClick={() => void connectLan(p, false, "file")}
-                      >
-                        <FolderOpen size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      <IconButton
-                        label={t("app.devices.connectTerminal")}
-                        className="iwr-icon-btn--compact"
-                        disabled={busy}
-                        onClick={() => void connectLan(p, false, "terminal")}
-                      >
-                        <Terminal size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      <IconButton
-                        label={t("app.devices.connectVirtual")}
-                        title={peerGuardTitle}
-                        className={isMobile ? "iwr-icon-btn--compact" : "iwr-icon-btn--compact iwr-icon-btn--snug"}
-                        disabled={busy || Boolean(peerGuard)}
-                        onClick={() => void connectLan(p, true)}
-                      >
-                        <MonitorSmartphone size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      {isMobile && primaryLive ? (
-                        <MobileDeviceResumeButton
-                          session={primaryLive}
-                          className="iwr-m-connect-pill"
-                          disabled={busy}
-                          onResume={mobilePool.activateSession}
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          className={isMobile ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill" : "iwr-btn iwr-btn--small iwr-btn--compact"}
-                          disabled={busy || Boolean(peerGuard)}
-                          title={peerGuardTitle}
-                          onClick={() => void connectLan(p)}
-                        >
-                          {t("common.connect")}
-                        </button>
-                      )}
-                    </div>
-                  </li>
+                  <DeviceCardItem
+                    key={p.fingerprint}
+                    displayName={displayName}
+                    platform={p.platform}
+                    primaryAddr={primary}
+                    fingerprint={p.fingerprint}
+                    note={savedEntry?.note}
+                    online
+                    guardBadge={renderPeerGuardBadge(peerGuard)}
+                    liveSessions={liveList}
+                    onCopyFingerprint={copyFingerprint}
+                    unifiedCard={useUnifiedMobileCard}
+                    isMobile={isMobile}
+                    inlineActions={
+                      useUnifiedMobileCard
+                        ? [fileAction, terminalAction, virtualAction, bookmarkAction]
+                        : [bookmarkAction, fileAction, terminalAction, virtualAction]
+                    }
+                    overflowActions={[]}
+                    primaryAction={primaryAction}
+                  />
                 );
               })}
             </ul>
@@ -519,7 +536,12 @@ export function DevicesPage() {
   const bookSection =
     showBook && !suppressEmptyBookOnAll ? (
       <section
-        className="iwr-card iwr-devices__card iwr-devices__card--tall"
+        className={[
+          "iwr-card iwr-devices__card iwr-devices__card--tall",
+          bookHasItems ? "iwr-devices__card--has-items" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
         aria-label={t("app.devices.book")}
       >
         <div className="iwr-card__header iwr-devices__card-header">
@@ -563,158 +585,142 @@ export function DevicesPage() {
                 const peerGuardTitle = peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined;
                 const isOnlineOnLan = isBookEntryOnlineOnLan(e, lanPeers);
                 const showWakeBtn = canWake && Boolean(validMac) && !isOnlineOnLan && !primaryLive;
-                const wakeBtn = showWakeBtn ? (
-                  <button
-                    type="button"
-                    className="iwr-btn iwr-btn--small iwr-btn--compact"
-                    disabled={wakingId === e.id}
-                    onClick={() => void wakeDevice(e)}
-                  >
-                    <Power size={isMobile ? 13 : 11} aria-hidden />
-                    {t("app.devices.wake")}
-                  </button>
-                ) : null;
+                const targetPayload = {
+                  addr: e.addr,
+                  altAddrs: e.altAddrs,
+                  fingerprint: e.fingerprint,
+                  name: e.alias,
+                  platform: e.platform,
+                };
+
+                const fileAction: DeviceActionSpec = {
+                  id: "file",
+                  label: t("app.devices.connectFile"),
+                  disabled: busy,
+                  icon: <FolderOpen size={actionIconSize} />,
+                  onClick: () => void connectTarget(targetPayload, false, "file"),
+                };
+                const terminalAction: DeviceActionSpec = {
+                  id: "terminal",
+                  label: t("app.devices.connectTerminal"),
+                  disabled: busy,
+                  icon: <Terminal size={actionIconSize} />,
+                  onClick: () => void connectTarget(targetPayload, false, "terminal"),
+                };
+                const virtualAction: DeviceActionSpec = {
+                  id: "virtual",
+                  label: t("app.devices.connectVirtual"),
+                  title: peerGuardTitle,
+                  snug: true,
+                  disabled: busy || Boolean(peerGuard),
+                  icon: <MonitorSmartphone size={actionIconSize} />,
+                  onClick: () => void connectTarget(targetPayload, true),
+                };
+                const wakeAction: DeviceActionSpec | null = showWakeBtn
+                  ? {
+                      id: "wake",
+                      label: t("app.devices.wake"),
+                      wake: true,
+                      disabled: wakingId === e.id,
+                      icon: (
+                        <Power
+                          size={useOverflowMenu ? actionIconSize : wakeInlineIconSize}
+                          aria-hidden
+                        />
+                      ),
+                      ...(useOverflowMenu ? {} : { textLabel: t("app.devices.wake") }),
+                      onClick: () => void wakeDevice(e),
+                    }
+                  : null;
+                const editAction: DeviceActionSpec = {
+                  id: "edit",
+                  label: t("common.edit"),
+                  icon: <Pencil size={actionIconSize} />,
+                  onClick: () => setEditing({ mode: "edit", entry: e }),
+                };
+                const deleteAction: DeviceActionSpec = {
+                  id: "delete",
+                  label: t("common.delete"),
+                  danger: true,
+                  dividerBefore: true,
+                  icon: <Trash2 size={actionIconSize} />,
+                  onClick: () => void adapter.removeAddressBook(e.id).then(reloadBook),
+                };
+
                 const connectBtn = (
                   <button
                     type="button"
-                    className={isMobile ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill" : "iwr-btn iwr-btn--small iwr-btn--compact"}
+                    className={
+                      useUnifiedMobileCard
+                        ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill"
+                        : "iwr-btn iwr-btn--small iwr-btn--compact"
+                    }
                     disabled={busy || Boolean(peerGuard)}
                     title={peerGuardTitle}
                     onClick={() =>
                       void connectTarget({
-                        addr: e.addr,
-                        altAddrs: e.altAddrs,
-                        fingerprint: e.fingerprint,
+                        ...targetPayload,
                         mac: validMac,
-                        name: e.alias,
-                        platform: e.platform,
                       })
                     }
                   >
                     {t("common.connect")}
                   </button>
                 );
+
+                const primaryAction =
+                  isMobile && primaryLive ? (
+                    <MobileDeviceResumeButton
+                      session={primaryLive}
+                      className="iwr-m-connect-pill"
+                      disabled={busy}
+                      onResume={mobilePool.activateSession}
+                    />
+                  ) : (
+                    connectBtn
+                  );
+
+                const inlineActions: DeviceActionSpec[] = !useUnifiedMobileCard
+                  ? [fileAction, terminalAction, virtualAction, ...(wakeAction ? [wakeAction] : [])]
+                  : !useOverflowMenu
+                    ? [
+                        fileAction,
+                        terminalAction,
+                        virtualAction,
+                        ...(wakeAction ? [wakeAction] : []),
+                        editAction,
+                        deleteAction,
+                      ]
+                    : isUltraCompact
+                      ? [fileAction, terminalAction, virtualAction]
+                      : [fileAction, terminalAction, virtualAction, ...(wakeAction ? [wakeAction] : [])];
+
+                const overflowActions: DeviceActionSpec[] = !useOverflowMenu
+                  ? []
+                  : isUltraCompact
+                    ? [...(wakeAction ? [wakeAction] : []), editAction, deleteAction]
+                    : [editAction, deleteAction];
+
                 return (
-                  <li key={e.id} className="iwr-list__item">
-                    <div className="iwr-list__main iwr-list__main--static">
-                      <span className="iwr-device-avatar">
-                        <PlatformIcon platform={e.platform ?? "windows"} size={isMobile ? 18 : 13} />
-                      </span>
-                      <div className="iwr-list__meta">
-                        <div className="iwr-list__name-row">
-                          <span className="iwr-list__name">{e.alias}</span>
-                          {renderPeerGuardBadge(peerGuard)}
-                          <MobileDeviceLiveBadge sessions={liveList} />
-                        </div>
-                        <div className="iwr-list__sub-row">
-                          <span className="iwr-list__sub iwr-tabular">{e.addr}</span>
-                          {e.fingerprint ? (
-                            <button
-                              type="button"
-                              className="iwr-list__fp--btn iwr-tabular"
-                              aria-label={`${t("app.devices.copyFingerprint")}: ${shortFingerprint(e.fingerprint)}`}
-                              title={t("app.devices.copyFingerprint")}
-                              onClick={() => copyFingerprint(e.fingerprint!)}
-                            >
-                              <span className="iwr-list__fp-pill">{shortFingerprint(e.fingerprint)}</span>
-                            </button>
-                          ) : null}
-                          {validMac ? <span className="iwr-list__fp-pill iwr-tabular">{validMac}</span> : null}
-                          {e.note ? <span className="iwr-list__note">{e.note}</span> : null}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="iwr-list__actions">
-                      <IconButton
-                        label={t("app.devices.connectFile")}
-                        className="iwr-icon-btn--compact"
-                        disabled={busy}
-                        onClick={() =>
-                          void connectTarget(
-                            {
-                              addr: e.addr,
-                              altAddrs: e.altAddrs,
-                              fingerprint: e.fingerprint,
-                              name: e.alias,
-                              platform: e.platform,
-                            },
-                            false,
-                            "file",
-                          )
-                        }
-                      >
-                        <FolderOpen size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      <IconButton
-                        label={t("app.devices.connectTerminal")}
-                        className="iwr-icon-btn--compact"
-                        disabled={busy}
-                        onClick={() =>
-                          void connectTarget(
-                            {
-                              addr: e.addr,
-                              altAddrs: e.altAddrs,
-                              fingerprint: e.fingerprint,
-                              name: e.alias,
-                              platform: e.platform,
-                            },
-                            false,
-                            "terminal",
-                          )
-                        }
-                      >
-                        <Terminal size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      <IconButton
-                        label={t("app.devices.connectVirtual")}
-                        title={peerGuardTitle}
-                        className={isMobile ? "iwr-icon-btn--compact" : "iwr-icon-btn--compact iwr-icon-btn--snug"}
-                        disabled={busy || Boolean(peerGuard)}
-                        onClick={() =>
-                          void connectTarget(
-                            {
-                              addr: e.addr,
-                              altAddrs: e.altAddrs,
-                              fingerprint: e.fingerprint,
-                              name: e.alias,
-                              platform: e.platform,
-                            },
-                            true,
-                          )
-                        }
-                      >
-                        <MonitorSmartphone size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      {wakeBtn}
-                      {!isMobile ? connectBtn : null}
-                      <IconButton
-                        className="iwr-icon-btn--compact"
-                        label={t("common.edit")}
-                        onClick={() => setEditing({ mode: "edit", entry: e })}
-                      >
-                        <Pencil size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      <IconButton
-                        label={t("common.delete")}
-                        className="iwr-icon-btn--compact iwr-icon-btn--danger"
-                        onClick={() => void adapter.removeAddressBook(e.id).then(reloadBook)}
-                      >
-                        <Trash2 size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      {isMobile
-                        ? primaryLive
-                          ? (
-                            <MobileDeviceResumeButton
-                              session={primaryLive}
-                              className="iwr-m-connect-pill"
-                              disabled={busy}
-                              onResume={mobilePool.activateSession}
-                            />
-                          )
-                          : connectBtn
-                        : null}
-                    </div>
-                  </li>
+                  <DeviceCardItem
+                    key={e.id}
+                    displayName={e.alias}
+                    platform={e.platform ?? "windows"}
+                    primaryAddr={e.addr}
+                    fingerprint={e.fingerprint}
+                    mac={validMac}
+                    note={e.note}
+                    online={isOnlineOnLan}
+                    guardBadge={renderPeerGuardBadge(peerGuard)}
+                    liveSessions={liveList}
+                    onCopyFingerprint={copyFingerprint}
+                    unifiedCard={useUnifiedMobileCard}
+                    isMobile={isMobile}
+                    inlineActions={inlineActions}
+                    overflowActions={overflowActions}
+                    primaryAction={primaryAction}
+                    desktopTrailingActions={!useUnifiedMobileCard ? [editAction, deleteAction] : undefined}
+                  />
                 );
               })}
             </ul>
@@ -726,11 +732,13 @@ export function DevicesPage() {
   const recentsSection =
     showRecents && !suppressEmptyRecentsOnAll ? (
       <section
-        className={
-          visibleCardCount === 1 || !hasLanCard
-            ? "iwr-card iwr-devices__card iwr-devices__card--tall"
-            : "iwr-card iwr-devices__card"
-        }
+        className={[
+          "iwr-card iwr-devices__card",
+          visibleCardCount === 1 || !hasLanCard ? "iwr-devices__card--tall" : "",
+          recentsHasItems ? "iwr-devices__card--has-items" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
         aria-label={t("app.recents.title")}
       >
         <div className="iwr-card__header iwr-devices__card-header">
@@ -778,168 +786,132 @@ export function DevicesPage() {
                 const recentMac = normalizeMacAddr(r.mac) ?? normalizeMacAddr(savedEntry?.mac);
                 const peerGuard = getPeerGuardStatus(r.fingerprint);
                 const peerGuardTitle = peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined;
+                const targetPayload = {
+                  addr: r.addr,
+                  altAddrs: r.altAddrs,
+                  fingerprint: r.fingerprint,
+                  name: displayName,
+                  platform: r.platform,
+                };
+
+                const bookmarkAction: DeviceActionSpec = {
+                  id: "bookmark",
+                  label: savedEntry ? t("app.devices.editBookmark") : t("app.devices.bookmark"),
+                  active: Boolean(savedEntry),
+                  icon: savedEntry ? <BookmarkCheck size={actionIconSize} /> : <Bookmark size={actionIconSize} />,
+                  onClick: () =>
+                    setEditing(
+                      savedEntry
+                        ? {
+                            mode: "edit",
+                            entry: savedEntry.mac || !recentMac ? savedEntry : { ...savedEntry, mac: recentMac },
+                          }
+                        : {
+                            mode: "add",
+                            initial: {
+                              alias: r.name,
+                              addr: r.addr,
+                              ...(r.altAddrs ? { altAddrs: r.altAddrs } : {}),
+                              ...(r.fingerprint ? { fingerprint: r.fingerprint } : {}),
+                              ...(recentMac ? { mac: recentMac } : {}),
+                              platform: r.platform,
+                            },
+                          },
+                    ),
+                };
+                const fileAction: DeviceActionSpec = {
+                  id: "file",
+                  label: t("app.devices.connectFile"),
+                  disabled: busy,
+                  icon: <FolderOpen size={actionIconSize} />,
+                  onClick: () => void connectTarget(targetPayload, false, "file"),
+                };
+                const terminalAction: DeviceActionSpec = {
+                  id: "terminal",
+                  label: t("app.devices.connectTerminal"),
+                  disabled: busy,
+                  icon: <Terminal size={actionIconSize} />,
+                  onClick: () => void connectTarget(targetPayload, false, "terminal"),
+                };
+                const virtualAction: DeviceActionSpec = {
+                  id: "virtual",
+                  label: t("app.devices.connectVirtual"),
+                  title: peerGuardTitle,
+                  snug: true,
+                  disabled: busy || Boolean(peerGuard),
+                  icon: <MonitorSmartphone size={actionIconSize} />,
+                  onClick: () => void connectTarget(targetPayload, true),
+                };
+                const removeAction: DeviceActionSpec = {
+                  id: "remove",
+                  label: t("app.recents.remove"),
+                  danger: true,
+                  dividerBefore: true,
+                  icon: <X size={actionIconSize} />,
+                  onClick: () => void adapter.removeRecent(r.addr).then(reloadRecents),
+                };
+
                 const connectBtn = (
                   <button
                     type="button"
-                    className={isMobile ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill" : "iwr-btn iwr-btn--small iwr-btn--compact"}
+                    className={
+                      useUnifiedMobileCard
+                        ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill"
+                        : "iwr-btn iwr-btn--small iwr-btn--compact"
+                    }
                     disabled={busy || Boolean(peerGuard)}
                     title={peerGuardTitle}
                     onClick={() =>
                       void connectTarget({
-                        addr: r.addr,
-                        altAddrs: r.altAddrs,
-                        fingerprint: r.fingerprint,
+                        ...targetPayload,
                         mac: recentMac,
-                        name: displayName,
-                        platform: r.platform,
                       })
                     }
                   >
                     {t("common.connect")}
                   </button>
                 );
+
+                const primaryAction =
+                  isMobile && primaryLive ? (
+                    <MobileDeviceResumeButton
+                      session={primaryLive}
+                      className="iwr-m-connect-pill"
+                      disabled={busy}
+                      onResume={mobilePool.activateSession}
+                    />
+                  ) : (
+                    connectBtn
+                  );
+
+                const inlineActions: DeviceActionSpec[] = !useUnifiedMobileCard
+                  ? [bookmarkAction, fileAction, terminalAction, virtualAction]
+                  : !useOverflowMenu
+                    ? [bookmarkAction, fileAction, terminalAction, virtualAction, removeAction]
+                    : [fileAction, terminalAction, virtualAction];
+
+                const overflowActions: DeviceActionSpec[] = useOverflowMenu
+                  ? [bookmarkAction, removeAction]
+                  : [];
+
                 return (
-                  <li key={r.addr} className="iwr-list__item">
-                    <div className="iwr-list__main iwr-list__main--static">
-                      <span className="iwr-device-avatar">
-                        <PlatformIcon platform={r.platform} size={isMobile ? 18 : 13} />
-                      </span>
-                      <div className="iwr-list__meta">
-                        <div className="iwr-list__name-row">
-                          <span className="iwr-list__name">{displayName}</span>
-                          {renderPeerGuardBadge(peerGuard)}
-                          <MobileDeviceLiveBadge sessions={liveList} />
-                        </div>
-                        <div className="iwr-list__sub-row">
-                          <span className="iwr-list__sub iwr-tabular">{r.addr}</span>
-                          {r.fingerprint ? (
-                            <button
-                              type="button"
-                              className="iwr-list__fp--btn iwr-tabular"
-                              aria-label={`${t("app.devices.copyFingerprint")}: ${shortFingerprint(r.fingerprint)}`}
-                              title={t("app.devices.copyFingerprint")}
-                              onClick={() => copyFingerprint(r.fingerprint!)}
-                            >
-                              <span className="iwr-list__fp-pill">{shortFingerprint(r.fingerprint)}</span>
-                            </button>
-                          ) : null}
-                          {savedEntry?.note ? <span className="iwr-list__note">{savedEntry.note}</span> : null}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="iwr-list__actions">
-                      <IconButton
-                        label={savedEntry ? t("app.devices.editBookmark") : t("app.devices.bookmark")}
-                        className={
-                          savedEntry
-                            ? "iwr-icon-btn--compact iwr-icon-btn--saved"
-                            : "iwr-icon-btn--compact"
-                        }
-                        onClick={() =>
-                          setEditing(
-                            savedEntry
-                              ? {
-                                  mode: "edit",
-                                  entry: savedEntry.mac || !recentMac ? savedEntry : { ...savedEntry, mac: recentMac },
-                                }
-                              : {
-                                  mode: "add",
-                                  initial: {
-                                    alias: r.name,
-                                    addr: r.addr,
-                                    ...(r.altAddrs ? { altAddrs: r.altAddrs } : {}),
-                                    ...(r.fingerprint ? { fingerprint: r.fingerprint } : {}),
-                                    ...(recentMac ? { mac: recentMac } : {}),
-                                    platform: r.platform,
-                                  },
-                                },
-                          )
-                        }
-                      >
-                        {savedEntry ? <BookmarkCheck size={isMobile ? 17 : 13} /> : <Bookmark size={isMobile ? 17 : 13} />}
-                      </IconButton>
-                      <IconButton
-                        label={t("app.devices.connectFile")}
-                        className="iwr-icon-btn--compact"
-                        disabled={busy}
-                        onClick={() =>
-                          void connectTarget(
-                            {
-                              addr: r.addr,
-                              altAddrs: r.altAddrs,
-                              fingerprint: r.fingerprint,
-                              name: displayName,
-                              platform: r.platform,
-                            },
-                            false,
-                            "file",
-                          )
-                        }
-                      >
-                        <FolderOpen size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      <IconButton
-                        label={t("app.devices.connectTerminal")}
-                        className="iwr-icon-btn--compact"
-                        disabled={busy}
-                        onClick={() =>
-                          void connectTarget(
-                            {
-                              addr: r.addr,
-                              altAddrs: r.altAddrs,
-                              fingerprint: r.fingerprint,
-                              name: displayName,
-                              platform: r.platform,
-                            },
-                            false,
-                            "terminal",
-                          )
-                        }
-                      >
-                        <Terminal size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      <IconButton
-                        label={t("app.devices.connectVirtual")}
-                        title={peerGuardTitle}
-                        className={isMobile ? "iwr-icon-btn--compact" : "iwr-icon-btn--compact iwr-icon-btn--snug"}
-                        disabled={busy || Boolean(peerGuard)}
-                        onClick={() =>
-                          void connectTarget(
-                            {
-                              addr: r.addr,
-                              altAddrs: r.altAddrs,
-                              fingerprint: r.fingerprint,
-                              name: displayName,
-                              platform: r.platform,
-                            },
-                            true,
-                          )
-                        }
-                      >
-                        <MonitorSmartphone size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      {!isMobile ? connectBtn : null}
-                      <IconButton
-                        className="iwr-icon-btn--compact"
-                        label={t("app.recents.remove")}
-                        onClick={() => void adapter.removeRecent(r.addr).then(reloadRecents)}
-                      >
-                        <X size={isMobile ? 17 : 13} />
-                      </IconButton>
-                      {isMobile
-                        ? primaryLive
-                          ? (
-                            <MobileDeviceResumeButton
-                              session={primaryLive}
-                              className="iwr-m-connect-pill"
-                              disabled={busy}
-                              onResume={mobilePool.activateSession}
-                            />
-                          )
-                          : connectBtn
-                        : null}
-                    </div>
-                  </li>
+                  <DeviceCardItem
+                    key={r.addr}
+                    displayName={displayName}
+                    platform={r.platform}
+                    primaryAddr={r.addr}
+                    fingerprint={r.fingerprint}
+                    note={savedEntry?.note}
+                    guardBadge={renderPeerGuardBadge(peerGuard)}
+                    liveSessions={liveList}
+                    onCopyFingerprint={copyFingerprint}
+                    unifiedCard={useUnifiedMobileCard}
+                    isMobile={isMobile}
+                    inlineActions={inlineActions}
+                    overflowActions={overflowActions}
+                    primaryAction={primaryAction}
+                    desktopTrailingActions={!useUnifiedMobileCard ? [removeAction] : undefined}
+                  />
                 );
               })}
             </ul>
