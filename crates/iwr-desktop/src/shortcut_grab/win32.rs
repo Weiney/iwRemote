@@ -298,13 +298,13 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, wparam: WPARAM, lparam: 
 
         match decision {
             GrabDecision::PassThrough { sync_events } => {
-                if !sync_events.is_empty()
-                    && let Some(wid) = webview_id
-                {
-                    let _ = shared.proxy.send_event(DesktopUiCmd::ViewerNativeKeyBatch {
-                        webview_id: wid,
-                        events: sync_events,
-                    });
+                if !sync_events.is_empty() {
+                    if let Some(wid) = webview_id {
+                        let _ = shared.proxy.send_event(DesktopUiCmd::ViewerNativeKeyBatch {
+                            webview_id: wid,
+                            events: sync_events,
+                        });
+                    }
                 }
                 false
             }
@@ -449,10 +449,10 @@ impl NativeShortcutGrabController {
                 let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
             }
         }
-        if let Some(handle) = self.thread.take()
-            && std::thread::current().id() != handle.thread().id()
-        {
-            let _ = handle.join();
+        if let Some(handle) = self.thread.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
         }
         let mut active = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
         if active
@@ -474,19 +474,19 @@ impl NativeShortcutGrabController {
         let target_changed = prev_active.as_deref() != webview_id;
 
         let mut reset_webview_id = None;
-        if let Some(prev_id) = prev_active
-            && (target_changed || !active_grab)
-        {
-            let had_keys = {
-                let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.swallowed_win_left = false;
-                st.swallowed_win_right = false;
-                st.last_down_code = None;
-                st.engine.reset()
-            };
-            self.shared.has_swallowed.store(false, Ordering::Release);
-            if had_keys {
-                reset_webview_id = Some(prev_id);
+        if let Some(prev_id) = prev_active {
+            if target_changed || !active_grab {
+                let had_keys = {
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.swallowed_win_left = false;
+                    st.swallowed_win_right = false;
+                    st.last_down_code = None;
+                    st.engine.reset()
+                };
+                self.shared.has_swallowed.store(false, Ordering::Release);
+                if had_keys {
+                    reset_webview_id = Some(prev_id);
+                }
             }
         }
 
