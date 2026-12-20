@@ -6,6 +6,7 @@ import {
   paintFullFrameToCanvas,
   paintTiledFrameToCanvas,
   type DecodedTileAsset,
+  type H264FallbackReason,
 } from "./videoDecode";
 
 export { getCanvasContext2d, invalidateCanvasContext2d } from "./videoDecode";
@@ -29,6 +30,8 @@ export interface VideoPipelineDeps {
   readonly onDimensions: (dims: { readonly width: number; readonly height: number }) => void;
   readonly onFirstFrame: () => void;
   readonly onTelemetry?: (telemetry: ClientRenderTelemetry) => void;
+  readonly onH264Fallback?: (reason: H264FallbackReason) => void;
+  readonly h264StallTimeoutMs?: number;
   readonly maxInflight?: number;
 }
 
@@ -105,6 +108,10 @@ export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
       droppedFrames += 1;
       scheduleTelemetry();
     },
+    onFallback: (reason) => {
+      deps.onH264Fallback?.(reason);
+    },
+    ...(deps.h264StallTimeoutMs !== undefined ? { stallTimeoutMs: deps.h264StallTimeoutMs } : {}),
   });
 
   const flushTelemetry = () => {

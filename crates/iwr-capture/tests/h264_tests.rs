@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use iwr_capture::{
-    h264_bitrate_kbps_for_settings, render_synthetic_rgba, H264StreamEncoder,
+    h264_bitrate_kbps_for_settings, h264_level52_capped_fps, render_synthetic_rgba,
+    H264StreamEncoder,
 };
 use iwr_protocol::{
     decode_h264_video_payload, scan_annex_b_nal_types, CodecPreference, QualityPreset,
@@ -96,6 +97,17 @@ fn h264_skips_full_frame_png_settle_above_megapixel_budget() {
         .encode_lossless_settle_if_due(&hd, true, true, t0 + Duration::from_secs(1))
         .expect("settle check")
         .is_none());
+}
+
+#[test]
+fn h264_level52_fps_cap_keeps_4k_within_level_5_2_while_preserving_120fps_on_tablet_and_1080p() {
+    assert_eq!(h264_level52_capped_fps(3840, 2160, 120), 60);
+    assert_eq!(h264_level52_capped_fps(3840, 2160, 60), 60);
+    assert_eq!(h264_level52_capped_fps(3840, 2160, 30), 30);
+    assert_eq!(h264_level52_capped_fps(2420, 1668, 120), 120);
+    assert_eq!(h264_level52_capped_fps(1320, 2322, 120), 120);
+    assert_eq!(h264_level52_capped_fps(1920, 1080, 120), 120);
+    assert_eq!(h264_level52_capped_fps(0, 0, 120), 120);
 }
 
 #[cfg(target_os = "macos")]
@@ -477,5 +489,57 @@ mod macos_vt_tests {
 
         let dims = verify_annex_b_sequence_decodes_via_videotoolbox(&[&ab0, &ab1, &ab2]);
         assert_eq!(dims, vec![(640, 360), (640, 360), (640, 360)]);
+    }
+
+    #[test]
+    fn macos_videotoolbox_h264_caps_4k_120fps_to_level_5_2_and_decodes_tablet_resolution() {
+        let mut enc = H264StreamEncoder::new_hardware().expect("macOS VideoToolbox H264 encoder");
+        let q = h264_quality(QualityPreset::Custom, Some(100_000), Some(120));
+        let t0 = Instant::now();
+
+        let uhd = render_synthetic_rgba(3840, 2160, 0);
+        let e_uhd = enc
+            .encode_next(&uhd, &q, 1000, 120, true, false, t0)
+            .expect("VT encode 4K@120")
+            .expect("must emit 4K IDR");
+        let (flags_uhd, ab_uhd) = decode_h264_video_payload(&e_uhd.bytes).expect("valid 4K payload");
+        assert_eq!(flags_uhd, H264_FLAG_KEYFRAME);
+        let sps_uhd = split_annex_b_nalus(ab_uhd)
+            .into_iter()
+            .find(|n| (n[0] & 0x1f) == 7)
+            .expect("4K SPS");
+        assert!(sps_uhd.len() >= 4, "SPS must carry profile/constraints/level");
+        assert!(
+            sps_uhd[3] <= 0x34,
+            "4K@120fps H.264 level_idc must stay <= Level 5.2 (0x34), got 0x{:02x}",
+            sps_uhd[3]
+        );
+
+        // Tablet resolution (2420x1668, non-multiple of 16) encodes and decodes cleanly.
+        let tablet0 = render_synthetic_rgba(2420, 1668, 1);
+        let tablet1 = render_synthetic_rgba(2420, 1668, 2);
+        let e_t0 = enc
+            .encode_next(&tablet0, &q, 1000, 120, false, false, t0 + Duration::from_millis(16))
+            .expect("VT encode tablet IDR")
+            .expect("must emit tablet IDR");
+        let e_t1 = enc
+            .encode_next(&tablet1, &q, 1000, 120, false, false, t0 + Duration::from_millis(32))
+            .expect("VT encode tablet delta")
+            .expect("must emit tablet delta");
+        let (ft0, ab_t0) = decode_h264_video_payload(&e_t0.bytes).expect("valid tablet IDR");
+        let (ft1, ab_t1) = decode_h264_video_payload(&e_t1.bytes).expect("valid tablet delta");
+        assert_eq!(ft0, H264_FLAG_KEYFRAME);
+        assert_eq!(ft1, 0);
+        let sps_tablet = split_annex_b_nalus(ab_t0)
+            .into_iter()
+            .find(|n| (n[0] & 0x1f) == 7)
+            .expect("tablet SPS");
+        assert!(
+            sps_tablet[3] <= 0x34,
+            "tablet H.264 level_idc must stay <= Level 5.2 (0x34), got 0x{:02x}",
+            sps_tablet[3]
+        );
+        let dims = verify_annex_b_sequence_decodes_via_videotoolbox(&[ab_t0, ab_t1]);
+        assert_eq!(dims, vec![(2420, 1668), (2420, 1668)]);
     }
 }

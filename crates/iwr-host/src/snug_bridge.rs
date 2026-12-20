@@ -301,6 +301,22 @@ pub fn is_snug_class_compatible(
     classify_controller(target_phys_w, target_phys_h, target_scale) == classify_snug_display(d)
 }
 
+/// Returns `true` when Snug's `config.json` explicitly enables a virtual screen matching the
+/// controller's form factor (e.g., an iPad expecting a configured tablet screen while Snug
+/// cold-starts its phone screen first).
+pub fn snug_config_expects_compatible_display(
+    configured: &[SnugConfiguredScreen],
+    target_phys_w: u32,
+    target_phys_h: u32,
+    target_scale: f64,
+) -> bool {
+    if configured.is_empty() || target_phys_w == 0 || target_phys_h == 0 {
+        return false;
+    }
+    let ctrl_form = classify_controller(target_phys_w, target_phys_h, target_scale);
+    configured.iter().any(|s| s.form_factor == ctrl_form)
+}
+
 pub struct SnugPollInput<'a> {
     pub displays: &'a [DisplayInfo],
     pub configured: &'a [SnugConfiguredScreen],

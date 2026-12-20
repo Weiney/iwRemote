@@ -9,10 +9,14 @@ export interface DecodedH264FrameEvent {
   readonly byteLength: number;
 }
 
+export type H264FallbackReason = "unsupported-config" | "decode-error" | "decode-stall";
+
 export interface H264CanvasDecoderCallbacks {
   readonly onDecodedFrame: (event: DecodedH264FrameEvent) => void;
   readonly onDroppedFrame?: () => void;
   readonly onError?: (error: unknown) => void;
+  readonly onFallback?: (reason: H264FallbackReason) => void;
+  readonly stallTimeoutMs?: number;
 }
 
 export interface H264EnqueueInput {

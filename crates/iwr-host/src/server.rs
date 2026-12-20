@@ -73,8 +73,9 @@ use crate::snug_bridge::{
     compute_snug_poll_plan, detect_snug_companion_with_override, ensure_snug_companion_running,
     is_snug_class_compatible, is_snug_display, is_snug_display_mode_settled, is_snug_installed,
     is_snug_running, load_snug_configured_screens, pick_best_snug_display,
-    request_snug_graceful_teardown, score_snug_display_match, ClientViewport,
-    MacosDockAutoHideGuard, SnugControllerSnapshot, SnugObservationSnapshot, SnugObservationWriter,
+    request_snug_graceful_teardown, score_snug_display_match,
+    snug_config_expects_compatible_display, ClientViewport, MacosDockAutoHideGuard,
+    SnugConfiguredScreen, SnugControllerSnapshot, SnugObservationSnapshot, SnugObservationWriter,
     SnugPollInput,
 };
 use crate::terminal::{SessionTerminalState, TerminalOpenRequest, TerminalOutbound};
@@ -4311,6 +4312,18 @@ struct SnugReconcileContext<'a> {
 }
 
 fn resolve_snug_reconcile_target(ctx: &SnugReconcileContext<'_>) -> Option<String> {
+    let configured = if ctx.defer_unsettled_snug {
+        load_snug_configured_screens()
+    } else {
+        Vec::new()
+    };
+    resolve_snug_reconcile_target_with_config(ctx, &configured)
+}
+
+fn resolve_snug_reconcile_target_with_config(
+    ctx: &SnugReconcileContext<'_>,
+    configured: &[SnugConfiguredScreen],
+) -> Option<String> {
     if !ctx.can_control || ctx.user_selected || !ctx.wants_virtual_display {
         return None;
     }
@@ -4335,9 +4348,21 @@ fn resolve_snug_reconcile_target(ctx: &SnugReconcileContext<'_>) -> Option<Strin
         if ctx.defer_unsettled_snug
             && !active_entry.is_some_and(is_snug_display)
             && is_snug_display(best_disp)
-            && !is_snug_display_mode_settled(best_disp, &load_snug_configured_screens())
         {
-            return None;
+            if !is_snug_display_mode_settled(best_disp, configured) {
+                return None;
+            }
+            if ctx.viewport.is_some()
+                && !is_snug_class_compatible(best_disp, vp_phys_w, vp_phys_h, vp_scale)
+                && snug_config_expects_compatible_display(
+                    configured,
+                    vp_phys_w,
+                    vp_phys_h,
+                    vp_scale,
+                )
+            {
+                return None;
+            }
         }
         return Some(best_disp.id.clone());
     }
@@ -7430,6 +7455,11 @@ fn resolve_poll_display_reconcile(
             };
         }
     }
+    let recently_unlocked = input
+        .unlocked_attach_until
+        .is_some_and(|deadline| {
+            deadline.saturating_duration_since(input.now) > Duration::from_millis(6500)
+        });
     if let Some(target_id) = resolve_snug_reconcile_target(&SnugReconcileContext {
         displays: input.displays,
         current_active: input.current_active,
@@ -7439,7 +7469,8 @@ fn resolve_poll_display_reconcile(
         snug_switched: input.snug_switched,
         allow_initial_attach,
         viewport: input.viewport,
-        defer_unsettled_snug: !input.fake_capture && input.session_elapsed < Duration::from_millis(3500),
+        defer_unsettled_snug: !input.fake_capture
+            && (input.session_elapsed < Duration::from_millis(3500) || recently_unlocked),
     }) {
         return PollDisplayReconcileDecision {
             next_active: target_id,
@@ -11644,5 +11675,146 @@ mod tests {
             viewport: Some(&vp),
         });
         assert_eq!(poll_vanished.next_active, "cg-1");
+    }
+
+    #[test]
+    fn snug_reconcile_defers_incompatible_phone_display_while_tablet_screen_is_configured() {
+        use crate::snug_bridge::SnugFormFactor;
+
+        let physical = DisplayInfo {
+            id: "cg-3".to_string(),
+            name: "Main Monitor".to_string(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            scale_factor: 2.0,
+            primary: true,
+            is_virtual: Some(false),
+            preset: None,
+        };
+        let snug_phone = DisplayInfo {
+            id: "cg-216".to_string(),
+            name: "Snug Phone".to_string(),
+            x: -660,
+            y: 0,
+            width: 1320,
+            height: 2322,
+            scale_factor: 2.0,
+            primary: false,
+            is_virtual: Some(true),
+            preset: Some(VirtualDisplayPreset::Phone),
+        };
+        let snug_tablet = DisplayInfo {
+            id: "cg-217".to_string(),
+            name: "Snug Tablet".to_string(),
+            x: 1920,
+            y: 0,
+            width: 2420,
+            height: 1668,
+            scale_factor: 2.0,
+            primary: false,
+            is_virtual: Some(true),
+            preset: Some(VirtualDisplayPreset::Tablet),
+        };
+        let configured_both = vec![
+            SnugConfiguredScreen {
+                name: "Snug Phone".to_string(),
+                form_factor: SnugFormFactor::Phone,
+                orientation_landscape: Some(false),
+                base_width: Some(660.0),
+            },
+            SnugConfiguredScreen {
+                name: "Snug Tablet".to_string(),
+                form_factor: SnugFormFactor::TabletOrDesktop,
+                orientation_landscape: Some(true),
+                base_width: Some(1210.0),
+            },
+        ];
+        let ipad_vp = ClientViewport {
+            width: 1210,
+            height: 834,
+            scale_factor: 2.0,
+        };
+
+        // Cold-start race: Snug spawns portrait Phone first (~0.8s before Tablet).
+        // During settle window, iPad must NOT prematurely attach to portrait Phone.
+        let phone_only = vec![physical.clone(), snug_phone.clone()];
+        assert_eq!(
+            resolve_snug_reconcile_target_with_config(
+                &SnugReconcileContext {
+                    displays: &phone_only,
+                    current_active: "cg-3",
+                    can_control: true,
+                    user_selected: false,
+                    wants_virtual_display: true,
+                    snug_switched: false,
+                    allow_initial_attach: true,
+                    viewport: Some(&ipad_vp),
+                    defer_unsettled_snug: true,
+                },
+                &configured_both,
+            ),
+            None
+        );
+
+        // Once Snug Tablet appears, iPad attaches immediately to the tablet display.
+        let both_present = vec![physical.clone(), snug_phone.clone(), snug_tablet];
+        assert_eq!(
+            resolve_snug_reconcile_target_with_config(
+                &SnugReconcileContext {
+                    displays: &both_present,
+                    current_active: "cg-3",
+                    can_control: true,
+                    user_selected: false,
+                    wants_virtual_display: true,
+                    snug_switched: false,
+                    allow_initial_attach: true,
+                    viewport: Some(&ipad_vp),
+                    defer_unsettled_snug: true,
+                },
+                &configured_both,
+            ),
+            Some("cg-217".to_string())
+        );
+
+        // After the settle window expires (defer_unsettled_snug == false), falls back to available Snug screen.
+        assert_eq!(
+            resolve_snug_reconcile_target_with_config(
+                &SnugReconcileContext {
+                    displays: &phone_only,
+                    current_active: "cg-3",
+                    can_control: true,
+                    user_selected: false,
+                    wants_virtual_display: true,
+                    snug_switched: false,
+                    allow_initial_attach: true,
+                    viewport: Some(&ipad_vp),
+                    defer_unsettled_snug: false,
+                },
+                &configured_both,
+            ),
+            Some("cg-216".to_string())
+        );
+
+        // If config only enables Phone (no Tablet configured), do not stall needlessly.
+        let configured_phone_only = vec![configured_both[0].clone()];
+        assert_eq!(
+            resolve_snug_reconcile_target_with_config(
+                &SnugReconcileContext {
+                    displays: &phone_only,
+                    current_active: "cg-3",
+                    can_control: true,
+                    user_selected: false,
+                    wants_virtual_display: true,
+                    snug_switched: false,
+                    allow_initial_attach: true,
+                    viewport: Some(&ipad_vp),
+                    defer_unsettled_snug: true,
+                },
+                &configured_phone_only,
+            ),
+            Some("cg-216".to_string())
+        );
     }
 }

@@ -267,9 +267,10 @@ export function VideoStage({
     if (!peer) return;
 
     let cancelled = false;
+    let h264FallbackTriggered = false;
     if (isWebCodecsH264Available() && typeof peer.setH264CodecEnabled === "function") {
       void probeH264DecoderSupport().then((supported) => {
-        if (!cancelled) {
+        if (!cancelled && !h264FallbackTriggered) {
           peer.setH264CodecEnabled?.(supported);
         }
       });
@@ -300,6 +301,12 @@ export function VideoStage({
       },
       onTelemetry: (telemetry) => {
         renderTelemetryRef.current?.(telemetry);
+      },
+      onH264Fallback: () => {
+        if (!cancelled && !h264FallbackTriggered) {
+          h264FallbackTriggered = true;
+          peer.setH264CodecEnabled?.(false);
+        }
       },
     });
     pipelineRef.current = pipeline;
