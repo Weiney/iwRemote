@@ -32,15 +32,20 @@ export const THREE_FINGER_SWIPE_MAX_MS = 450;
 /** Movement below this (px) still counts as a tap / long-press. */
 export const TAP_SLOP_PX = 10;
 /** Finger-distance change (px) that turns a two-finger gesture into a pinch. */
-export const PINCH_SLOP_PX = 28;
+export const PINCH_SLOP_PX = 36;
 /** Proportional finger-distance change relative to initial spacing for pinch entry. */
-export const PINCH_SCALE_RATIO_SLOP = 0.16;
+export const PINCH_SCALE_RATIO_SLOP = 0.22;
 /** Opposing finger-distance change (px) required to enter pinch when fingers move apart/together. */
-export const PINCH_OPPOSING_SLOP_PX = 22;
+export const PINCH_OPPOSING_SLOP_PX = 30;
 /** Grace window (ms) to promote/cancel staggered multi-finger touchdowns cleanly. */
 export const MULTI_FINGER_STAGGER_MS = 75;
-/** Zoom scales below this snap cleanly back to 1.0x so future 2-finger scrolls never trap in pan. */
-export const ZOOM_SNAP_DEADBAND = 1.02;
+/** Zoom scales below this snap cleanly back to 1.0x (aligned with 1:1 reset button > 1.05x) so future 2-finger scrolls never trap in pan. */
+export const ZOOM_SNAP_DEADBAND = 1.05;
+const DIRECTION_MIN_MOVE_PX = 8;
+const PINCH_OPPOSING_MIN_FINGER_PX = 10;
+const PINCH_FAST_CONFIRM_PX = 60;
+const PINCH_FAST_CONFIRM_RATIO = 0.25;
+const PINCH_CONFIRM_FRAMES = 2;
 export const TOUCHPAD_ACCEL = 1.5;
 export const TOUCH_SCROLL_UNITS_PER_PX = 2;
 export const MAX_ZOOM = 5;
@@ -180,6 +185,8 @@ export function createTouchController(opts: TouchControllerOptions): TouchContro
   let twoStartAt = 0;
   let lastCentroid: Pt = { x: 0, y: 0 };
   let twoTapExpired = false;
+  let pinchConfirmCount = 0;
+  let pinchConfirmSign = 0;
 
   // Three-finger gesture
   let threeStart: Pt = { x: 0, y: 0 };
@@ -382,6 +389,8 @@ export function createTouchController(opts: TouchControllerOptions): TouchContro
     zoom0 = { ...zoom };
     twoStartAt = nowMs();
     twoTapExpired = false;
+    pinchConfirmCount = 0;
+    pinchConfirmSign = 0;
     vx = 0;
     vy = 0;
     lastMoveTime = twoStartAt;
@@ -437,6 +446,8 @@ export function createTouchController(opts: TouchControllerOptions): TouchContro
     inertialHoldReady = false;
     twoIdA = null;
     twoIdB = null;
+    pinchConfirmCount = 0;
+    pinchConfirmSign = 0;
     scrollHapticCarryPx = 0;
     phase = "idle";
     rel.reset();
@@ -459,52 +470,97 @@ export function createTouchController(opts: TouchControllerOptions): TouchContro
     const vy2 = b.y - b0.y;
     const lenA = Math.hypot(ux, uy);
     const lenB = Math.hypot(vx2, vy2);
+    const minFingerMove = Math.min(lenA, lenB);
     const pinchDelta = Math.abs(d - d0);
     const panDelta = dist(c, c0);
-    const cosTheta = lenA >= 4 && lenB >= 4 ? (ux * vx2 + uy * vy2) / (lenA * lenB) : null;
+    const cosTheta =
+      lenA >= DIRECTION_MIN_MOVE_PX && lenB >= DIRECTION_MIN_MOVE_PX
+        ? (ux * vx2 + uy * vy2) / (lenA * lenB)
+        : null;
 
     if (phase === "two") {
-      const pinchThreshold = Math.min(52, Math.max(PINCH_SLOP_PX, d0 * PINCH_SCALE_RATIO_SLOP));
-      const isParallel = cosTheta !== null && cosTheta > 0.35;
-      const isOpposing = cosTheta !== null && cosTheta < -0.15;
-      const extremeSpread = pinchDelta > Math.max(44, panDelta * 1.75);
+      const pinchThreshold = Math.min(60, Math.max(PINCH_SLOP_PX, d0 * PINCH_SCALE_RATIO_SLOP));
+      const opposingThreshold = Math.max(PINCH_OPPOSING_SLOP_PX, d0 * 0.2);
+      const isParallel = cosTheta !== null && cosTheta > 0.25;
+      const isOpposing =
+        cosTheta !== null &&
+        cosTheta < -0.35 &&
+        minFingerMove >= PINCH_OPPOSING_MIN_FINGER_PX;
+      const sameDirY =
+        uy * vy2 > 0 &&
+        Math.min(Math.abs(uy), Math.abs(vy2)) >= 6 &&
+        Math.abs(c.y - c0.y) >= TAP_SLOP_PX;
+      const sameDirX =
+        ux * vx2 > 0 &&
+        Math.min(Math.abs(ux), Math.abs(vx2)) >= 6 &&
+        Math.abs(c.x - c0.x) >= TAP_SLOP_PX;
+      const sameDirScroll = sameDirY || sameDirX;
+      const extremeSpread = pinchDelta > Math.max(72, panDelta * 2.5, d0 * 0.45);
       const shouldPinch =
-        (isOpposing && pinchDelta > PINCH_OPPOSING_SLOP_PX) ||
-        (!isParallel && pinchDelta > pinchThreshold && pinchDelta > panDelta * 1.15) ||
-        (isParallel && extremeSpread);
+        (isOpposing && pinchDelta > opposingThreshold && pinchDelta > panDelta * 1.5) ||
+        (!isParallel &&
+          !sameDirScroll &&
+          pinchDelta > pinchThreshold &&
+          pinchDelta > panDelta * 1.6) ||
+        (isParallel && !sameDirScroll && extremeSpread);
 
-      if (isParallel && !extremeSpread) {
+      const enterScrollOrPan = () => {
+        pinchConfirmCount = 0;
+        pinchConfirmSign = 0;
+        const vp = opts.viewport();
+        const hasOcclusion = (vp.occludedBottom ?? 0) > 0;
+        phase = zoom.scale > 1 || (hasOcclusion && mode !== "touchpad") ? "pan" : "scroll";
+        if (phase === "scroll") {
+          scrollHapticCarryPx = 0;
+          if (mode !== "touchpad") syncCursorForScroll(c0);
+        }
+      };
+
+      if ((isParallel || sameDirScroll) && !extremeSpread) {
+        pinchConfirmCount = 0;
+        pinchConfirmSign = 0;
         if (panDelta <= TAP_SLOP_PX) return;
-        const vp = opts.viewport();
-        const hasOcclusion = (vp.occludedBottom ?? 0) > 0;
-        phase = zoom.scale > 1 || (hasOcclusion && mode !== "touchpad") ? "pan" : "scroll";
-        if (phase === "scroll") {
-          scrollHapticCarryPx = 0;
-          if (mode !== "touchpad") syncCursorForScroll(c0);
-        }
+        enterScrollOrPan();
       } else if (shouldPinch) {
-        phase = "pinch";
-      } else if (panDelta > TAP_SLOP_PX) {
-        const vp = opts.viewport();
-        const hasOcclusion = (vp.occludedBottom ?? 0) > 0;
-        phase = zoom.scale > 1 || (hasOcclusion && mode !== "touchpad") ? "pan" : "scroll";
-        if (phase === "scroll") {
-          scrollHapticCarryPx = 0;
-          if (mode !== "touchpad") syncCursorForScroll(c0);
+        const sign = d >= d0 ? 1 : -1;
+        const fastConfirm =
+          pinchDelta >= PINCH_FAST_CONFIRM_PX &&
+          (d0 <= 0 || pinchDelta >= d0 * PINCH_FAST_CONFIRM_RATIO) &&
+          pinchDelta >= panDelta * 1.8;
+        if (fastConfirm) {
+          phase = "pinch";
+        } else {
+          if (pinchConfirmSign === sign) {
+            pinchConfirmCount += 1;
+          } else {
+            pinchConfirmSign = sign;
+            pinchConfirmCount = 1;
+          }
+          if (pinchConfirmCount < PINCH_CONFIRM_FRAMES) return;
+          phase = "pinch";
         }
+      } else if (panDelta > TAP_SLOP_PX) {
+        enterScrollOrPan();
       } else {
+        pinchConfirmCount = 0;
+        pinchConfirmSign = 0;
         return;
       }
       clearTimers();
     }
     if (
       phase === "pinch" ||
-      (phase === "pan" && zoom.scale > 1 && cosTheta !== null && cosTheta < -0.2 && pinchDelta > 56)
+      (phase === "pan" &&
+        zoom.scale > 1 &&
+        cosTheta !== null &&
+        cosTheta < -0.45 &&
+        minFingerMove >= 12 &&
+        pinchDelta > Math.max(64, panDelta * 1.8))
     ) {
       phase = "pinch";
       const vp = opts.viewport();
       const rawScale = zoom0.scale * (d0 > 0 ? d / d0 : 1);
-      const targetScale = zoom0.scale > 1 && rawScale <= 1.035 ? 1 : rawScale;
+      const targetScale = zoom0.scale > 1 && rawScale <= ZOOM_SNAP_DEADBAND ? 1 : rawScale;
       const scale = Math.min(MAX_ZOOM, Math.max(1, targetScale));
       // Keep the content point that was under the initial centroid under the current centroid.
       const px = (c0.x - vp.x - zoom0.tx) / zoom0.scale;
@@ -556,6 +612,10 @@ export function createTouchController(opts: TouchControllerOptions): TouchContro
       stopInertia();
       if (activeTouches) {
         pruneTouchesToActive(activeTouches);
+        for (let i = 0; i < activeTouches.length; i++) {
+          const t = activeTouches[i];
+          if (t && touches.has(t.id)) touches.set(t.id, { x: t.x, y: t.y });
+        }
         if (touches.size === 0 && phase !== "idle") {
           releaseDragIfHeld();
           toIdle();

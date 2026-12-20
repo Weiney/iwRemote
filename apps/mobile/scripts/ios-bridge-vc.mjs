@@ -206,6 +206,7 @@ class IwrBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDeleg
             wv.scrollView.bounces = false
             wv.scrollView.alwaysBounceVertical = false
             wv.scrollView.alwaysBounceHorizontal = false
+            wv.scrollView.pinchGestureRecognizer?.isEnabled = false
             if indirectScrollRecognizer == nil {
                 let pan = UIPanGestureRecognizer(target: self, action: #selector(handleIndirectScroll(_:)))
                 if #available(iOS 13.4, *) {
@@ -335,6 +336,10 @@ class IwrBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDeleg
         if scrollView.contentOffset != .zero {
             scrollView.setContentOffset(.zero, animated: false)
         }
+    }
+
+    public func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        return nil
     }
 
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
