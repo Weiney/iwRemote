@@ -5,6 +5,24 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.4] - 2026-12-20
+
+### Added
+
+- **Selective Desktop Viewer System Shortcut Grab (macOS & Windows)** (#7):
+  - Added native OS shortcut interception for focused desktop Viewer windows using macOS `CGEventTap` (with non-Edit `NSApp.mainMenu` shortcut suppression while actively grabbing) and Windows `SetWindowsHookExW(WH_KEYBOARD_LL)` (paired with WebView2 browser accelerator suppression), forwarding system and app shortcuts cleanly to the remote host while letting normal text input, clipboard shortcuts, and local CJK/IME composition pass through untouched.
+  - Added anti-lockout escape hatches: double-tap **Right Option** on macOS or **Right Ctrl** on Windows toggles pause/resume with guaranteed paired key-up/reset delivery, alongside a compact Viewer toolbar status pill with click-to-toggle and macOS Accessibility permission guidance.
+- **3-Layer Ed25519 Reciprocal-Control & Self-Connection Guard** (#8):
+  - Blocked desktop-to-desktop self-connection (`A -> A`) and reciprocal desktop control (`A <-> B`) loops in `Control` and `View` modes across controller pre-check, desktop IPC (`viewer.reportTarget`), and host-side `CtlHello` verification using permanent Ed25519 host fingerprints, while keeping `File` and `Terminal` modes allowed and preserving backward compatibility for web, mobile, and legacy clients.
+
+### Fixed
+
+- **macOS Physical Display Default & Share Link Cleanup** (#6):
+  - Made macOS Snug virtual display activation opt-in via `CtlHello.preferVirtualDisplay` so desktop-to-macOS sessions default to the physical display unless explicitly requested, and removed hardcoded `vd=auto` from tray share links.
+- **Remote Chord Injection Fidelity (`iwr-input`)** (#7):
+  - Added CoreGraphics `NumericPad` / `SecondaryFn` key flags, low-16-bit left/right device modifier masks, and `NonCoalesced` flags on macOS synthesized keyboard events so `Ctrl+Arrow` (Spaces/Mission Control) and left/right modifier chords inject reliably.
+  - Added realistic modifier-settle and chord-dwell pacing to `InputBackend::special()` and `Win32InputBackend::special()` so macOS Dock and Windows DWM do not drop `Cmd+Tab` / `Alt+Tab` switcher chords.
+
 ## [3.1.3] - 2026-12-20
 
 ### Performance & Video Pipeline
@@ -73,6 +91,7 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.4]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.4
 [3.1.3]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.3
 [3.1.2]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.2
 [3.1.1]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.1

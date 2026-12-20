@@ -114,7 +114,7 @@ describe("createNativeDesktopAdapter (window.__IWR_NATIVE__)", () => {
   it("includes normalized hostFingerprint in getClientIdentity and bridges viewer.reportTarget", async () => {
     window.__IWR_NATIVE_BOOT__ = {
       platform: "macos",
-      appVersion: "3.1.3",
+      appVersion: "3.1.4",
       clientId: "0123456789abcdef",
       hostFingerprint: " AABBCCDD11223344 ",
       deviceName: "Workstation-Mac",
@@ -125,7 +125,7 @@ describe("createNativeDesktopAdapter (window.__IWR_NATIVE__)", () => {
       if (method === "app.bootstrap") {
         return {
           platform: "macos",
-          appVersion: "3.1.3",
+          appVersion: "3.1.4",
           clientId: "0123456789abcdef",
           settings,
           listenStatus: {
