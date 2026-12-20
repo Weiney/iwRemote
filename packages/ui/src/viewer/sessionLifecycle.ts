@@ -1,12 +1,73 @@
 import type {
   ControllerPeerOptions,
+  DisplayInfo,
   PlatformAdapter,
   QualitySettings,
+  ScaleMode,
   SessionMode,
   Settings,
   ViewerParams,
 } from "@iwr/protocol";
-import type { ViewportSnapshot } from "./virtualDisplay";
+import { isSnugDisplay, type ViewportSnapshot } from "./virtualDisplay";
+
+const AUTO_SCALE_MIN_HOST_PIXELS = 2_100_000; // Leave <= 1080p hosts at 1000‰
+const AUTO_SCALE_MIN_PERMILLE = 500;
+const AUTO_SCALE_MAX_PERMILLE = 1000;
+const AUTO_SCALE_STEP_PERMILLE = 50;
+const AUTO_SCALE_NOOP_RATIO = 0.92;
+
+export interface ViewportAutoScaleInput {
+  readonly hostDisplay: DisplayInfo | null;
+  readonly viewport: ViewportSnapshot | null;
+  readonly scaleMode?: ScaleMode;
+  readonly isVirtualDisplay?: boolean;
+}
+
+/**
+ * Computes a viewport-matched default `outputScalePermille` (500..=1000, quantized to 50‰)
+ * when the user has not explicitly pinned a manual resolution scale.
+ *
+ * Returns `null` when dimensions are unavailable, `1000` for <= 1080p hosts, `original` 1:1
+ * scale mode, virtual/Snug displays (which already size to the controller viewport), or when
+ * the controller viewport can display >= 92% of the host's physical pixels.
+ */
+export function computeViewportAutoOutputScalePermille(
+  input: ViewportAutoScaleInput,
+): number | null {
+  const { hostDisplay, viewport, scaleMode = "fit", isVirtualDisplay = false } = input;
+  if (!hostDisplay || !viewport) return null;
+  if (
+    hostDisplay.width <= 0 ||
+    hostDisplay.height <= 0 ||
+    viewport.width <= 0 ||
+    viewport.height <= 0
+  ) {
+    return null;
+  }
+  if (
+    scaleMode === "original" ||
+    isVirtualDisplay ||
+    hostDisplay.virtual === true ||
+    isSnugDisplay(hostDisplay)
+  ) {
+    return AUTO_SCALE_MAX_PERMILLE;
+  }
+  const hostPixels = hostDisplay.width * hostDisplay.height;
+  if (hostPixels <= AUTO_SCALE_MIN_HOST_PIXELS) {
+    return AUTO_SCALE_MAX_PERMILLE;
+  }
+
+  const effectiveDpr = Math.min(2, Math.max(1, Number.isFinite(viewport.scaleFactor) ? viewport.scaleFactor : 1));
+  const vpPhysW = viewport.width * effectiveDpr;
+  const vpPhysH = viewport.height * effectiveDpr;
+  const ratio = Math.min(vpPhysW / hostDisplay.width, vpPhysH / hostDisplay.height);
+  if (!Number.isFinite(ratio) || ratio >= AUTO_SCALE_NOOP_RATIO) {
+    return AUTO_SCALE_MAX_PERMILLE;
+  }
+
+  const rawPermille = Math.ceil((ratio * 1000) / AUTO_SCALE_STEP_PERMILLE) * AUTO_SCALE_STEP_PERMILLE;
+  return Math.min(AUTO_SCALE_MAX_PERMILLE, Math.max(AUTO_SCALE_MIN_PERMILLE, rawPermille));
+}
 
 export interface ResumeTokenRecord {
   readonly token: string;

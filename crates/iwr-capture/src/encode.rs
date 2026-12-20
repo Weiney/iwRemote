@@ -23,6 +23,10 @@ const MAX_SETTLE_TILES_PER_PASS: usize = 600;
 const MAX_SETTLE_PIXELS_PER_PASS: u64 = 600_000;
 const MAX_BG_SETTLE_TILES_PER_MOTION_FRAME: usize = 180;
 const HIGH_MEGAPIXEL_THRESHOLD: u64 = 3_200_000;
+const HIGH_MEGAPIXEL_LARGE_MOTION_PIXELS: u64 = 500_000;
+// Stay below jpeg.rs's CHROMA_444_QUALITY_THRESHOLD (85) on large Retina
+// keyframes / heavy motion so Tiled fallback stays on fast 4:2:0 subsampling.
+const HIGH_MEGAPIXEL_FAST_JPEG_QUALITY: u8 = 84;
 
 #[derive(Clone, Copy)]
 struct SettleBudget {
@@ -37,8 +41,8 @@ const fn settle_budget_for_frame(total_pixels: u64) -> SettleBudget {
         SettleBudget {
             small_lossless_px: 49_152,
             settle_delay: Duration::from_millis(220),
-            max_settle_per_pass: 320,
-            max_bg_settle_per_motion: 48,
+            max_settle_per_pass: 120,
+            max_bg_settle_per_motion: 0,
         }
     } else {
         SettleBudget {
@@ -611,10 +615,15 @@ impl TiledStreamEncoder {
                 codec,
             );
             self.last_task_count = self.tasks_scratch.len();
+            let keyframe_jpeg_quality = if total_pixels > HIGH_MEGAPIXEL_THRESHOLD {
+                jpeg_quality.min(HIGH_MEGAPIXEL_FAST_JPEG_QUALITY)
+            } else {
+                jpeg_quality
+            };
             let tiles = encode_tile_tasks(
                 frame,
                 &self.tasks_scratch,
-                jpeg_quality,
+                keyframe_jpeg_quality,
                 &mut self.worker_scratches,
             )?;
             let payload = TiledVideoPayload {
@@ -728,7 +737,11 @@ impl TiledStreamEncoder {
 
             // Mixed-mode progressive background lossless settle: while part of the screen
             // is continuously animating, still settle stationary tiles that have aged >= settle_delay.
-            if allow_lossless_settle && !full_screen_fallback && dirty_pixels <= total_pixels / 2 {
+            if allow_lossless_settle
+                && budget.max_bg_settle_per_motion > 0
+                && !full_screen_fallback
+                && dirty_pixels <= total_pixels / 2
+            {
                 self.settle_mask.resize(total_tiles, false);
                 self.settle_mask.fill(false);
                 let mut bg_settle_count = 0usize;
@@ -779,10 +792,17 @@ impl TiledStreamEncoder {
             }
 
             self.last_task_count = self.tasks_scratch.len();
+            let motion_jpeg_quality = if total_pixels > HIGH_MEGAPIXEL_THRESHOLD
+                && (full_screen_fallback || dirty_pixels > HIGH_MEGAPIXEL_LARGE_MOTION_PIXELS)
+            {
+                jpeg_quality.min(HIGH_MEGAPIXEL_FAST_JPEG_QUALITY)
+            } else {
+                jpeg_quality
+            };
             let tiles = encode_tile_tasks(
                 frame,
                 &self.tasks_scratch,
-                jpeg_quality,
+                motion_jpeg_quality,
                 &mut self.worker_scratches,
             )?;
             let payload = TiledVideoPayload { flags: 0, tiles };
@@ -1477,7 +1497,66 @@ mod tests {
             .map(|t| usize::from(t.w) * usize::from(t.h))
             .sum();
         assert!(settled_px > 0 && settled_px <= MAX_SETTLE_PIXELS_PER_PASS as usize);
+        assert!(settled_px <= 120 * (TILE_SIZE as usize) * (TILE_SIZE as usize));
         assert!(encoder.has_pending_lossless_settle());
+
+        // High-MP motion frames do not piggyback background PNG settle tiles, even after settle_delay.
+        for y in 0..64 {
+            for x in 0..1024 {
+                let idx = ((y * w + x) * 4) as usize;
+                frame.rgba[idx] = frame.rgba[idx].wrapping_add(11);
+            }
+        }
+        let late_motion = encoder
+            .encode_next(
+                &frame,
+                &settings,
+                false,
+                true,
+                t0 + Duration::from_millis(500),
+            )
+            .expect("late motion ok")
+            .expect("late motion emitted");
+        let late_dec =
+            TiledVideoPayload::decode(&late_motion.bytes, late_motion.width, late_motion.height)
+                .unwrap();
+        assert!(
+            late_dec.tiles.iter().all(|t| t.codec == VIDEO_CODEC_JPEG),
+            "high-MP motion frames must not piggyback PNG settle tiles"
+        );
+    }
+
+    #[test]
+    fn high_megapixel_keyframe_caps_jpeg_to_fast_420_under_high_custom_bitrate() {
+        let mut encoder = TiledStreamEncoder::new();
+        let ultra_custom = QualitySettings {
+            preset: QualityPreset::Custom,
+            bitrate_kbps: Some(40_000),
+            fps: Some(60),
+            codec: CodecPreference::Jpeg,
+        };
+        // streaming_jpeg_quality is >= 85 (4:4:4 territory), so high-MP keyframe cap must shrink payload.
+        assert!(streaming_jpeg_quality(&ultra_custom) >= 85);
+
+        let frame = render_synthetic_rgba(2400, 1600, 3);
+        let kf = encoder
+            .encode_next(&frame, &ultra_custom, true, false, Instant::now())
+            .expect("high-MP keyframe ok")
+            .expect("high-MP keyframe emitted");
+        let dec = TiledVideoPayload::decode(&kf.bytes, kf.width, kf.height).unwrap();
+        assert!(dec.tiles.iter().all(|t| t.codec == VIDEO_CODEC_JPEG));
+
+        // Compare against explicit Q95 4:4:4 encoding of the same frame — fast 4:2:0 cap should be strictly smaller.
+        let mut scratch = Vec::new();
+        let full_444 =
+            encode_subrect_jpeg(&frame, 0, 0, frame.width, frame.height, 95, &mut scratch)
+                .unwrap();
+        let tiled_jpeg_bytes: usize = dec.tiles.iter().map(|t| t.bytes.len()).sum();
+        assert!(
+            tiled_jpeg_bytes < full_444.len(),
+            "expected fast 4:2:0 capped high-MP keyframe ({tiled_jpeg_bytes} B) < Q95 4:4:4 ({} B)",
+            full_444.len()
+        );
     }
 
     #[test]

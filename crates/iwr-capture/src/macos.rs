@@ -26,8 +26,8 @@ use macos_sck::{MacosSckManager, SckCaptureTarget};
 use crate::synthetic::render_standby_rgba_into;
 use crate::{
     classify_macos_display_with_model, downscale_rgba_frame_if_needed, scaled_even_dimensions,
-    CaptureBackend, CaptureFrameStatus, RawRgbaFrame, MACOS_SNUG_PORTRAIT_PRODUCT_ID,
-    MACOS_SNUG_REAL_VENDOR_ID, MACOS_SNUG_VENDOR_ID,
+    CaptureBackend, CaptureFrameStatus, NativeCaptureOutcome, RawRgbaFrame,
+    MACOS_SNUG_PORTRAIT_PRODUCT_ID, MACOS_SNUG_REAL_VENDOR_ID, MACOS_SNUG_VENDOR_ID,
 };
 
 type CGDirectDisplayID = u32;
@@ -738,6 +738,64 @@ impl CaptureBackend for MacosCaptureBackend {
             *last_seq = 0;
         }
         Ok(status)
+    }
+
+    fn capture_native_if_changed_scaled(
+        &self,
+        display_id: &str,
+        include_cursor: bool,
+        output_scale_permille: u16,
+        last_seq: &mut u64,
+    ) -> Result<NativeCaptureOutcome, String> {
+        {
+            let sim = self
+                .simulated_virtual
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if sim.iter().any(|d| d.id == display_id) {
+                return Ok(NativeCaptureOutcome::Unsupported);
+            }
+        }
+        let find_target =
+            |list: &[(CGDirectDisplayID, DisplayInfo)]| -> Option<(CGDirectDisplayID, u32, u32)> {
+                if display_id.is_empty() || display_id == "primary" {
+                    list.iter()
+                        .find(|(_, d)| d.primary)
+                        .or_else(|| list.first())
+                        .map(|(id, d)| (*id, d.width, d.height))
+                } else {
+                    list.iter()
+                        .find(|(_, d)| d.id == display_id)
+                        .map(|(id, d)| (*id, d.width, d.height))
+                }
+            };
+
+        let mut cg_list = self.cached_cg_displays();
+        let target = match find_target(&cg_list) {
+            Some(found) => Some(found),
+            None => {
+                cg_list = self.refresh_cg_displays();
+                find_target(&cg_list)
+            }
+        };
+        let Some((cg_id, px_w, px_h)) = target else {
+            return Ok(NativeCaptureOutcome::Unsupported);
+        };
+        let (target_w, target_h) = scaled_even_dimensions(px_w, px_h, output_scale_permille);
+        match self.sck.capture_native_into(
+            SckCaptureTarget {
+                cg_id,
+                width: target_w,
+                height: target_h,
+                include_cursor,
+                max_fps: self.target_fps.load(Ordering::Relaxed),
+            },
+            Some(last_seq),
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) if err == "macos_screen_permission_denied" => Err(err),
+            Err(_) => Ok(NativeCaptureOutcome::Unsupported),
+        }
     }
 
     fn query_cursor_shape(&self) -> RemoteCursorShape {

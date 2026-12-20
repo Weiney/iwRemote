@@ -2622,6 +2622,12 @@ impl IpcRouter {
         }
     }
 
+    /// Pause periodic background LAN active scanning while at least one remote
+    /// viewer session window is open, resuming cleanly once all viewer windows close.
+    pub fn set_active_viewer_sessions(&self, count: usize) {
+        self.lan.set_background_scan_paused(count > 0);
+    }
+
     pub fn abort_downloads_for_webview(&self, webview_id: &str) {
         let aborted: Vec<ActiveDownloadFile> = {
             let mut guard = self

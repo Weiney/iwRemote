@@ -14,7 +14,7 @@ use super::macos_sck_ffi::{
     IwrSckStreamOutput, SckFrameSlot, SendRetained,
 };
 use super::{current_curtain_snapshot, screen_capture_permitted};
-use crate::{CaptureFrameStatus, RawRgbaFrame};
+use crate::{CaptureFrameStatus, NativeCaptureOutcome, NativePixelFrame, RawRgbaFrame};
 
 #[link(name = "ScreenCaptureKit", kind = "framework")]
 extern "C" {}
@@ -148,12 +148,11 @@ impl MacosSckManager {
         }
     }
 
-    pub(super) fn capture_into(
+    pub(super) fn capture_native_into(
         &self,
         target: SckCaptureTarget,
         last_seq: Option<&mut u64>,
-        out: &mut RawRgbaFrame,
-    ) -> Result<CaptureFrameStatus, String> {
+    ) -> Result<NativeCaptureOutcome, String> {
         if !screen_capture_permitted() {
             return Err("macos_screen_permission_denied".to_string());
         }
@@ -205,22 +204,53 @@ impl MacosSckManager {
         if !slot.has_frame {
             return Err("sck_no_frame_yet".to_string());
         }
+        let seq = slot.frame_seq;
         if let Some(seq_ref) = last_seq {
-            if *seq_ref != 0 && slot.frame_seq == *seq_ref {
-                return Ok(CaptureFrameStatus::Unchanged);
+            if *seq_ref != 0 && seq == *seq_ref {
+                return Ok(NativeCaptureOutcome::Unchanged);
             }
-            out.width = slot.frame.width;
-            out.height = slot.frame.height;
-            out.rgba.resize(slot.frame.rgba.len(), 0);
-            out.rgba.copy_from_slice(&slot.frame.rgba);
-            *seq_ref = slot.frame_seq;
-            return Ok(CaptureFrameStatus::Captured);
+            let Some(pixel_buffer) = slot.latest_pb.clone() else {
+                return Err("sck_no_frame_yet".to_string());
+            };
+            *seq_ref = seq;
+            let width = pixel_buffer.width();
+            let height = pixel_buffer.height();
+            return Ok(NativeCaptureOutcome::Captured(NativePixelFrame {
+                width,
+                height,
+                seq,
+                pixel_buffer,
+            }));
         }
-        out.width = slot.frame.width;
-        out.height = slot.frame.height;
-        out.rgba.resize(slot.frame.rgba.len(), 0);
-        out.rgba.copy_from_slice(&slot.frame.rgba);
-        Ok(CaptureFrameStatus::Captured)
+        let Some(pixel_buffer) = slot.latest_pb.clone() else {
+            return Err("sck_no_frame_yet".to_string());
+        };
+        let width = pixel_buffer.width();
+        let height = pixel_buffer.height();
+        Ok(NativeCaptureOutcome::Captured(NativePixelFrame {
+            width,
+            height,
+            seq,
+            pixel_buffer,
+        }))
+    }
+
+    pub(super) fn capture_into(
+        &self,
+        target: SckCaptureTarget,
+        last_seq: Option<&mut u64>,
+        out: &mut RawRgbaFrame,
+    ) -> Result<CaptureFrameStatus, String> {
+        // Clone the retained CVPixelBuffer under lock (~50ns) and release all SCK locks
+        // before running the SIMD BGRA->RGBA readback into `out`.
+        match self.capture_native_into(target, last_seq)? {
+            NativeCaptureOutcome::Unchanged => Ok(CaptureFrameStatus::Unchanged),
+            NativeCaptureOutcome::Captured(native) => {
+                native.copy_to_rgba(out)?;
+                Ok(CaptureFrameStatus::Captured)
+            }
+            NativeCaptureOutcome::Unsupported => Err("sck_unsupported".to_string()),
+        }
     }
 }
 

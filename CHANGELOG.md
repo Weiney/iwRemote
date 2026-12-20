@@ -5,6 +5,31 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.3] - 2026-12-20
+
+### Performance & Video Pipeline
+
+- **macOS Hardware H.264 End-to-End Unlock**:
+  - Served the embedded macOS desktop UI over a hardened, loopback-only (`127.0.0.1`) HTTP asset server with deterministic port binding (`21129`, fallback `21130..=21138`) so WKWebView exposes `[SecureContext]` (`VideoDecoder` / WebCodecs H.264 & `crypto.subtle`) while preserving `localStorage` preferences across restarts and locking navigation/IPC handlers strictly to the active loopback origin.
+  - Updated `CodecPreference::Auto` in `iwr-host` to automatically negotiate hardware H.264 whenever the controller advertises WebCodecs H.264 support, with graceful fallback to `VIDEO_CODEC_TILED` when hardware encoding is unavailable or explicit `Jpeg`/`Png` is selected.
+- **Zero-Copy macOS ScreenCaptureKit -> Async VideoToolbox H.264 Pipeline**:
+  - Passed retained native `CVPixelBuffer` handles (`MacosPixelBuffer`) directly from ScreenCaptureKit callbacks (`queueDepth = 5`) into `VTCompressionSessionEncodeFrame`, eliminating `BGRA -> RGBA -> BGRA` software roundtrip copies on the H.264 path and moving Tiled readback outside the SCK mutex.
+  - Replaced per-frame synchronous `VTCompressionSessionCompleteFrames` drains with a bounded async output queue (`kVTCompressionPropertyKey_MaxFrameDelayCount = 1`) and guarded H.264 full-frame lossless PNG settle (`<= 1 MP` / `<= 512 KiB`) to eliminate Retina pipeline stalls.
+- **Viewport-Aware Auto Scaling, NEON BGRA Conversion & High-MP Tiled Fallback**:
+  - Added viewport-aware default `outputScalePermille` negotiation (`500..=1000`, 50‰ steps) when unpinned so 1080p/2K viewer windows avoid pulling full 4K/5K physical frames, while preserving explicit user selections, `<= 1080p` hosts, `original` 1:1 mode, and Snug/virtual displays.
+  - Added an `aarch64` NEON (`vld4q_u8`/`vst4q_u8`) BGRA -> RGBA row converter and tightened `> 3.2 MP` Tiled fallback budgets (fast 4:2:0 JPEG Q84 cap on high-MP keyframes/large motion and lighter idle settle passes).
+- **Network & LAN Discovery Quietness**:
+  - Stopped expanding historical off-subnet `scan_hints` into full `/24` TCP sweeps (off-subnet hints now probe only their exact saved `IP:port`) and paused periodic background active LAN scanning while remote viewer windows are open (preserving manual Refresh).
+
+### Fixed
+
+- **Mobile Touch Gestures**:
+  - Prevented two-finger vertical scrolling from mis-triggering pinch-to-zoom on mobile touch viewports (#4).
+
+### Documentation
+
+- Redesigned `README.md` and `README.en.md` as landing pages highlighting mobile-to-desktop control, Snug virtual display adaptation, and end-to-end encrypted P2P architecture (#2, #3).
+
 ## [3.1.2] - 2026-12-16
 
 ### Fixed
@@ -48,5 +73,6 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.3]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.3
 [3.1.2]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.2
 [3.1.1]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.1

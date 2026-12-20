@@ -112,6 +112,7 @@ extern "C" {
     pub(crate) static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
     pub(crate) static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
     pub(crate) static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    pub(crate) static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
     pub(crate) static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
     pub(crate) static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 

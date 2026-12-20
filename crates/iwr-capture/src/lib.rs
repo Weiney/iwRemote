@@ -22,6 +22,8 @@ pub mod linux_xrandr;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
+mod macos_pixel_buffer;
+#[cfg(target_os = "macos")]
 mod macos_vt_annexb;
 #[cfg(target_os = "macos")]
 mod macos_vt_ffi;
@@ -51,6 +53,8 @@ pub use encode::{
     TiledStreamEncoder,
 };
 pub use h264::{h264_bitrate_kbps_for_settings, H264StreamEncoder};
+#[cfg(target_os = "macos")]
+pub use macos_pixel_buffer::MacosPixelBuffer;
 pub use synthetic::{
     render_standby_rgba_into, render_synthetic_rgba, render_synthetic_rgba_into,
     SyntheticCaptureBackend,
@@ -106,6 +110,58 @@ pub struct RawRgbaFrame {
 pub enum CaptureFrameStatus {
     Captured,
     Unchanged,
+}
+
+/// Platform-native GPU pixel buffer returned when zero-copy hardware encoding is active.
+#[derive(Debug, Clone)]
+pub struct NativePixelFrame {
+    #[cfg(target_os = "macos")]
+    pub width: u32,
+    #[cfg(target_os = "macos")]
+    pub height: u32,
+    #[cfg(target_os = "macos")]
+    pub seq: u64,
+    #[cfg(target_os = "macos")]
+    pub pixel_buffer: MacosPixelBuffer,
+}
+
+impl NativePixelFrame {
+    #[cfg(target_os = "macos")]
+    pub const fn dims(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub const fn dims(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub const fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub const fn seq(&self) -> u64 {
+        0
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn copy_to_rgba(&self, out: &mut RawRgbaFrame) -> Result<(), String> {
+        self.pixel_buffer.copy_to_rgba(out)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn copy_to_rgba(&self, _out: &mut RawRgbaFrame) -> Result<(), String> {
+        Err("native pixel buffer unavailable on this platform".to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum NativeCaptureOutcome {
+    Captured(NativePixelFrame),
+    Unchanged,
+    Unsupported,
 }
 
 pub fn scaled_even_dimensions(native_w: u32, native_h: u32, permille: u16) -> (u32, u32) {
@@ -199,6 +255,16 @@ pub trait CaptureBackend: Send + Sync {
         self.capture_rgba_into(display_id, include_cursor, out)?;
         downscale_rgba_frame_if_needed(out, output_scale_permille);
         Ok(CaptureFrameStatus::Captured)
+    }
+
+    fn capture_native_if_changed_scaled(
+        &self,
+        _display_id: &str,
+        _include_cursor: bool,
+        _output_scale_permille: u16,
+        _last_seq: &mut u64,
+    ) -> Result<NativeCaptureOutcome, String> {
+        Ok(NativeCaptureOutcome::Unsupported)
     }
 
     fn query_cursor_shape(&self) -> RemoteCursorShape {

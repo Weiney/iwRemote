@@ -51,7 +51,6 @@ const HOST_IPS_CACHE_TTL_MS: u64 = 20_000;
 const MULTICAST_REJOIN_INTERVAL_SECS: u64 = 15;
 const DIRECT_SCAN_INTERVAL_SECS: u64 = 30;
 const MAX_SCAN_IPS_PER_SWEEP: usize = 768;
-const MAX_HINT_EXTRA_SUBNETS: usize = 2;
 const MAX_DIRECT_SCAN_PORTS: usize = 3;
 const UDP_PROBE_BATCH_SIZE: usize = 32;
 const UDP_PROBE_BATCH_DELAY_MS: u64 = 4;
@@ -276,6 +275,10 @@ struct SharedState {
     direct_scan_ports: RwLock<Vec<u16>>,
     scan_in_progress: AtomicBool,
     rescan_requested: AtomicBool,
+    manual_rescan_requested: AtomicBool,
+    background_scan_paused: AtomicBool,
+    #[cfg(test)]
+    direct_scan_runs: std::sync::atomic::AtomicU64,
     stopped: AtomicBool,
     shutdown_notify: Notify,
     multicast_target: Option<SocketAddr>,
@@ -632,6 +635,10 @@ impl LanDiscoveryService {
             direct_scan_ports: RwLock::new(vec![DEFAULT_DIRECT_PORT]),
             scan_in_progress: AtomicBool::new(false),
             rescan_requested: AtomicBool::new(false),
+            manual_rescan_requested: AtomicBool::new(false),
+            background_scan_paused: AtomicBool::new(false),
+            #[cfg(test)]
+            direct_scan_runs: std::sync::atomic::AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
             multicast_target,
@@ -711,6 +718,16 @@ impl LanDiscoveryHandle {
         let _ = self.state.cmd_tx.send(DiscoveryCmd::ProbeNow);
     }
 
+    pub fn set_background_scan_paused(&self, paused: bool) {
+        self.state
+            .background_scan_paused
+            .store(paused, Ordering::Release);
+    }
+
+    pub fn is_background_scan_paused(&self) -> bool {
+        self.state.background_scan_paused.load(Ordering::Acquire)
+    }
+
     pub fn announce_now(&self) {
         let _ = self.state.cmd_tx.send(DiscoveryCmd::AnnounceNow);
     }
@@ -784,7 +801,7 @@ impl LanDiscoveryHandle {
     fn trigger_tcp_beacon_scan_for_test(&self, targets: Vec<SocketAddr>) {
         let state = self.state.clone();
         tokio::spawn(async move {
-            scan_tcp_beacon_targets(&state, targets).await;
+            scan_tcp_beacon_targets(&state, targets, true).await;
         });
     }
 
@@ -838,25 +855,6 @@ impl Drop for ScanProgressGuard {
     }
 }
 
-fn effective_scan_prefix(netmask: Ipv4Addr) -> Option<u32> {
-    let prefix_len = contiguous_mask_prefix(netmask).unwrap_or(24);
-    if prefix_len >= 31 {
-        return None;
-    }
-    Some(prefix_len.max(24))
-}
-
-fn is_ip_in_discovered_subnets(ip: Ipv4Addr, subnets: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
-    let ip_u32 = u32::from(ip);
-    subnets.iter().any(|&(sub_ip, sub_mask)| {
-        let Some(prefix) = effective_scan_prefix(sub_mask) else {
-            return false;
-        };
-        let mask = u32::MAX << (32 - prefix);
-        (ip_u32 & mask) == (u32::from(sub_ip) & mask)
-    })
-}
-
 fn build_direct_scan_plan(
     subnets: &[(Ipv4Addr, Ipv4Addr)],
     hints: &[SocketAddr],
@@ -865,7 +863,9 @@ fn build_direct_scan_plan(
     let local_ips: HashSet<Ipv4Addr> = subnets.iter().map(|(ip, _)| *ip).collect();
     let mut scan_ips: Vec<Ipv4Addr> = Vec::new();
     let mut seen_ips: HashSet<Ipv4Addr> = HashSet::new();
+    let mut local_subnet_ips: Vec<Ipv4Addr> = Vec::new();
 
+    // Probe exact saved/historical hint hosts first (never expand off-subnet hints into /24 sweeps).
     for &hint in hints {
         if let IpAddr::V4(v4) = hint.ip() {
             if !local_ips.contains(&v4)
@@ -877,44 +877,17 @@ fn build_direct_scan_plan(
         }
     }
 
+    // Only expand directly attached local LAN interface subnets within the sweep budget.
     for &(local_ip, netmask) in subnets {
         for ip in enumerate_subnet_scan_ips(local_ip, netmask) {
             if scan_ips.len() >= MAX_SCAN_IPS_PER_SWEEP {
                 break;
             }
-            if !local_ips.contains(&ip) && seen_ips.insert(ip) {
-                scan_ips.push(ip);
-            }
-        }
-    }
-
-    let mut extra_subnet_prefixes: Vec<[u8; 3]> = Vec::new();
-    let slash24 = Ipv4Addr::new(255, 255, 255, 0);
-    for &hint in hints {
-        if scan_ips.len() >= MAX_SCAN_IPS_PER_SWEEP {
-            break;
-        }
-        let IpAddr::V4(v4) = hint.ip() else {
-            continue;
-        };
-        if !is_rfc1918_ipv4(v4) || is_ip_in_discovered_subnets(v4, subnets) {
-            continue;
-        }
-        let oct = v4.octets();
-        let prefix = [oct[0], oct[1], oct[2]];
-        if extra_subnet_prefixes.contains(&prefix) {
-            continue;
-        }
-        if extra_subnet_prefixes.len() >= MAX_HINT_EXTRA_SUBNETS {
-            continue;
-        }
-        extra_subnet_prefixes.push(prefix);
-        for ip in enumerate_subnet_scan_ips(v4, slash24) {
-            if scan_ips.len() >= MAX_SCAN_IPS_PER_SWEEP {
-                break;
-            }
-            if !local_ips.contains(&ip) && seen_ips.insert(ip) {
-                scan_ips.push(ip);
+            if !local_ips.contains(&ip) {
+                local_subnet_ips.push(ip);
+                if seen_ips.insert(ip) {
+                    scan_ips.push(ip);
+                }
             }
         }
     }
@@ -928,6 +901,7 @@ fn build_direct_scan_plan(
     let mut tcp_targets: Vec<SocketAddr> = Vec::new();
     let mut seen_tcp: HashSet<SocketAddr> = HashSet::new();
 
+    // Exact saved/historical hints are probed only at their exact saved IP:port.
     for &hint in hints {
         if hint.port() == 0 {
             continue;
@@ -942,7 +916,8 @@ fn build_direct_scan_plan(
         }
     }
 
-    for &ip in &scan_ips {
+    // Directly attached local LAN subnet hosts are probed across active_ports.
+    for &ip in &local_subnet_ips {
         for &port in &active_ports {
             if port == 0 {
                 continue;
@@ -964,8 +939,12 @@ async fn sweep_udp_discover_probes(
     sock: &TokioUdpSocket,
     state: &SharedState,
     targets: &[Ipv4Addr],
+    allow_when_paused: bool,
 ) {
-    if targets.is_empty() || state.stopped.load(Ordering::Acquire) {
+    if targets.is_empty()
+        || state.stopped.load(Ordering::Acquire)
+        || (!allow_when_paused && state.background_scan_paused.load(Ordering::Acquire))
+    {
         return;
     }
     if !sock.local_addr().map(|a| a.is_ipv4()).unwrap_or(false) {
@@ -975,7 +954,9 @@ async fn sweep_udp_discover_probes(
         return;
     };
     for (idx, &ip) in targets.iter().enumerate() {
-        if state.stopped.load(Ordering::Acquire) {
+        if state.stopped.load(Ordering::Acquire)
+            || (!allow_when_paused && state.background_scan_paused.load(Ordering::Acquire))
+        {
             break;
         }
         let target = SocketAddr::new(IpAddr::V4(ip), state.discovery_port);
@@ -1083,14 +1064,24 @@ async fn probe_single_tcp_beacon(addr: SocketAddr) -> Option<LanBeacon> {
     .flatten()
 }
 
-async fn scan_tcp_beacon_targets(state: &Arc<SharedState>, targets: Vec<SocketAddr>) {
-    if targets.is_empty() || state.stopped.load(Ordering::Acquire) {
+async fn scan_tcp_beacon_targets(
+    state: &Arc<SharedState>,
+    targets: Vec<SocketAddr>,
+    allow_when_paused: bool,
+) {
+    if targets.is_empty()
+        || state.stopped.load(Ordering::Acquire)
+        || (!allow_when_paused && state.background_scan_paused.load(Ordering::Acquire))
+    {
         return;
     }
     let sem = Arc::new(Semaphore::new(TCP_SCAN_CONCURRENCY));
     let mut join_set = tokio::task::JoinSet::new();
 
     for addr in targets {
+        if !allow_when_paused && state.background_scan_paused.load(Ordering::Acquire) {
+            break;
+        }
         let permit = tokio::select! {
             () = state.wait_shutdown() => {
                 join_set.abort_all();
@@ -1101,6 +1092,10 @@ async fn scan_tcp_beacon_targets(state: &Arc<SharedState>, targets: Vec<SocketAd
                 p
             }
         };
+        if !allow_when_paused && state.background_scan_paused.load(Ordering::Acquire) {
+            drop(permit);
+            break;
+        }
         let task_state = state.clone();
         join_set.spawn(async move {
             let _permit = permit;
@@ -1140,7 +1135,17 @@ async fn scan_tcp_beacon_targets(state: &Arc<SharedState>, targets: Vec<SocketAd
     }
 }
 
-async fn run_direct_intranet_scan_once(sock: &TokioUdpSocket, state: &Arc<SharedState>) {
+async fn run_direct_intranet_scan_once(
+    sock: &TokioUdpSocket,
+    state: &Arc<SharedState>,
+    allow_when_paused: bool,
+) {
+    if !allow_when_paused && state.background_scan_paused.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(test)]
+    state.direct_scan_runs.fetch_add(1, Ordering::AcqRel);
+
     let subnets = state
         .discovered_subnets
         .read()
@@ -1159,13 +1164,20 @@ async fn run_direct_intranet_scan_once(sock: &TokioUdpSocket, state: &Arc<Shared
 
     let plan = build_direct_scan_plan(&subnets, &hints, &ports);
     tokio::join!(
-        sweep_udp_discover_probes(sock, state, &plan.udp_ipv4_targets),
-        scan_tcp_beacon_targets(state, plan.tcp_targets),
+        sweep_udp_discover_probes(sock, state, &plan.udp_ipv4_targets, allow_when_paused),
+        scan_tcp_beacon_targets(state, plan.tcp_targets, allow_when_paused),
     );
 }
 
-fn trigger_direct_intranet_scan(sock: Arc<TokioUdpSocket>, state: Arc<SharedState>) {
+fn trigger_direct_intranet_scan(
+    sock: Arc<TokioUdpSocket>,
+    state: Arc<SharedState>,
+    is_manual: bool,
+) {
     if state.stopped.load(Ordering::Acquire) {
+        return;
+    }
+    if !is_manual && state.background_scan_paused.load(Ordering::Acquire) {
         return;
     }
     if state
@@ -1173,29 +1185,46 @@ fn trigger_direct_intranet_scan(sock: Arc<TokioUdpSocket>, state: Arc<SharedStat
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        if is_manual {
+            state.manual_rescan_requested.store(true, Ordering::Release);
+        }
         state.rescan_requested.store(true, Ordering::Release);
         return;
     }
 
     tokio::spawn(async move {
+        let mut allow_when_paused = is_manual;
         loop {
             let guard = ScanProgressGuard(state.clone());
             state.rescan_requested.store(false, Ordering::Release);
+            state
+                .manual_rescan_requested
+                .store(false, Ordering::Release);
             if state.stopped.load(Ordering::Acquire) {
                 break;
             }
-            run_direct_intranet_scan_once(&sock, &state).await;
+            if allow_when_paused || !state.background_scan_paused.load(Ordering::Acquire) {
+                run_direct_intranet_scan_once(&sock, &state, allow_when_paused).await;
+            }
+            let manual_rescan = state
+                .manual_rescan_requested
+                .swap(false, Ordering::AcqRel);
             let rescan = !state.stopped.load(Ordering::Acquire)
                 && state.rescan_requested.swap(false, Ordering::AcqRel);
             drop(guard);
-            if (rescan
+            let pending_manual =
+                manual_rescan || state.manual_rescan_requested.load(Ordering::Acquire);
+            let should_rescan = (rescan
                 || (!state.stopped.load(Ordering::Acquire)
                     && state.rescan_requested.load(Ordering::Acquire)))
+                && (pending_manual || !state.background_scan_paused.load(Ordering::Acquire));
+            if should_rescan
                 && state
                     .scan_in_progress
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
+                allow_when_paused = pending_manual;
                 continue;
             }
             break;
@@ -1525,8 +1554,8 @@ async fn run_discovery_loop(
     bonjour.sync_from_state(&state);
     send_beacon_to_targets(&sock, &state).await;
     send_probe_to_targets(&sock, &state).await;
-    if state.enable_auto_network_discovery {
-        trigger_direct_intranet_scan(sock.clone(), state.clone());
+    if state.enable_auto_network_discovery && !state.background_scan_paused.load(Ordering::Acquire) {
+        trigger_direct_intranet_scan(sock.clone(), state.clone(), false);
     }
 
     let sweep_ms = (state.peer_ttl_ms / 2).clamp(50, 2_000);
@@ -1557,7 +1586,7 @@ async fn run_discovery_loop(
                     Some(DiscoveryCmd::ProbeNow) => {
                         send_probe_to_targets(&sock, &state).await;
                         if state.enable_auto_network_discovery {
-                            trigger_direct_intranet_scan(sock.clone(), state.clone());
+                            trigger_direct_intranet_scan(sock.clone(), state.clone(), true);
                         }
                     }
                     Some(DiscoveryCmd::AnnounceNow) => {
@@ -1616,7 +1645,9 @@ async fn run_discovery_loop(
                 }
             }
             _ = direct_scan_tick.tick(), if state.enable_auto_network_discovery => {
-                trigger_direct_intranet_scan(sock.clone(), state.clone());
+                if !state.background_scan_paused.load(Ordering::Acquire) {
+                    trigger_direct_intranet_scan(sock.clone(), state.clone(), false);
+                }
             }
             _ = iface_refresh_tick.tick(), if multicast_group_v4.is_some() || state.enable_auto_network_discovery => {
                 refresh_network_interfaces(
@@ -2810,30 +2841,53 @@ mod tests {
 
     #[tokio::test]
     async fn lan_discovery_contains_zero_external_tailscale_or_child_process_spawns() {
-        // Verify direct scan plan handles routed CGNAT hints, up to 2 extra RFC1918 /24 subnets,
-        // self-IP exclusion, 768-host cap, and clean in-process lifecycle without external CLI calls.
+        // Verify direct scan plan probes exact off-subnet hints (never expanding them into /24
+        // sweeps), scans only directly attached local subnets within budget, excludes self-IP,
+        // and runs cleanly in-process without external CLI calls.
         let local_subnets = vec![(
-            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(172, 16, 1, 10),
             Ipv4Addr::new(255, 255, 255, 0),
         )];
         let hints = vec![
             "100.64.0.5:21120".parse().unwrap(),
-            "192.168.2.50:21121".parse().unwrap(),
-            "192.168.3.60:21120".parse().unwrap(),
-            "192.168.4.70:21120".parse().unwrap(),
+            "198.51.100.42:21121".parse().unwrap(),
+            "203.0.113.10:21120".parse().unwrap(),
+            "172.17.50.70:21121".parse().unwrap(),
         ];
         let plan = build_direct_scan_plan(&local_subnets, &hints, &[21120, 21121]);
         assert!(plan.udp_ipv4_targets.len() <= MAX_SCAN_IPS_PER_SWEEP);
+        // Exact hint IPs are included, and NONE of their sibling /24 addresses are expanded.
         assert!(plan.udp_ipv4_targets.contains(&Ipv4Addr::new(100, 64, 0, 5)));
         assert!(!plan.udp_ipv4_targets.contains(&Ipv4Addr::new(100, 64, 0, 6)));
-        assert!(plan.udp_ipv4_targets.contains(&Ipv4Addr::new(192, 168, 2, 1)));
-        assert!(plan.udp_ipv4_targets.contains(&Ipv4Addr::new(192, 168, 3, 1)));
-        // 3rd extra RFC1918 /24 subnet is NOT expanded beyond its exact hint IP (capped at 2 extra /24s).
-        assert!(plan.udp_ipv4_targets.contains(&Ipv4Addr::new(192, 168, 4, 70)));
-        assert!(!plan.udp_ipv4_targets.contains(&Ipv4Addr::new(192, 168, 4, 1)));
-        assert!(!plan.udp_ipv4_targets.contains(&Ipv4Addr::new(192, 168, 1, 10)));
-        // Exact scan hints appear first in TCP targets.
+        assert!(plan.udp_ipv4_targets.contains(&Ipv4Addr::new(198, 51, 100, 42)));
+        assert!(!plan.udp_ipv4_targets.contains(&Ipv4Addr::new(198, 51, 100, 1)));
+        assert!(plan.udp_ipv4_targets.contains(&Ipv4Addr::new(203, 0, 113, 10)));
+        assert!(!plan.udp_ipv4_targets.contains(&Ipv4Addr::new(203, 0, 113, 1)));
+        assert!(plan.udp_ipv4_targets.contains(&Ipv4Addr::new(172, 17, 50, 70)));
+        assert!(!plan.udp_ipv4_targets.contains(&Ipv4Addr::new(172, 17, 50, 1)));
+        // Directly attached local subnet IS expanded (excluding self-IP).
+        assert!(plan.udp_ipv4_targets.contains(&Ipv4Addr::new(172, 16, 1, 1)));
+        assert!(!plan.udp_ipv4_targets.contains(&Ipv4Addr::new(172, 16, 1, 10)));
+        // Exact scan hints appear first in TCP targets and off-subnet hints are probed ONLY at their exact saved IP:port.
         assert_eq!(plan.tcp_targets[..4], hints);
+        assert!(
+            !plan
+                .tcp_targets
+                .contains(&"198.51.100.42:21120".parse().unwrap()),
+            "off-subnet hint must not be probed on unrelated ports"
+        );
+        assert!(
+            !plan
+                .tcp_targets
+                .contains(&"172.17.50.70:21120".parse().unwrap()),
+            "off-subnet RFC1918 hint must not be expanded or probed on unrelated ports"
+        );
+        assert!(
+            !plan
+                .tcp_targets
+                .contains(&"172.17.50.1:21120".parse().unwrap()),
+            "off-subnet RFC1918 hint must not trigger a /24 sweep"
+        );
 
         let svc = LanDiscoveryService::start(LanDiscoveryOptions {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -2867,6 +2921,81 @@ mod tests {
         svc.shutdown();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(svc.state.stopped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn background_scan_pause_skips_automatic_sweeps_but_allows_manual_probe_and_resume() {
+        let svc = LanDiscoveryService::start_with_flags(
+            LanDiscoveryOptions {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                multicast_v4: None,
+                broadcast_targets: Vec::new(),
+                beacon_interval_ms: 60_000,
+                peer_ttl_ms: 5_000,
+                local_fingerprint: Some("0a0b0c0d0e0f1011".to_string()),
+                beacon: None,
+            },
+            Some((true, false)),
+        )
+        .expect("start discovery service with auto scan enabled");
+
+        // Wait briefly for the initial startup scan to settle, then clear subnets/hints so test scans are instant.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Ok(mut g) = svc.state.discovered_subnets.write() {
+            g.clear();
+        }
+        svc.set_scan_hints(Vec::new());
+        while svc.state.scan_in_progress.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Pause background scanning (e.g., while an active remote viewing session is open).
+        svc.set_background_scan_paused(true);
+        assert!(svc.is_background_scan_paused());
+        let runs_before = svc.state.direct_scan_runs.load(Ordering::Acquire);
+
+        // Background trigger must be skipped while paused.
+        let dummy_sock = Arc::new(
+            TokioUdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("bind dummy udp"),
+        );
+        trigger_direct_intranet_scan(dummy_sock.clone(), svc.state.clone(), false);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            svc.state.direct_scan_runs.load(Ordering::Acquire),
+            runs_before,
+            "background direct scan must not run while paused"
+        );
+
+        // Manual refresh (probe_now) must still run even while paused.
+        svc.probe_now();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while svc.state.direct_scan_runs.load(Ordering::Acquire) <= runs_before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("manual probe_now runs even while background scan is paused");
+
+        while svc.state.scan_in_progress.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let runs_after_manual = svc.state.direct_scan_runs.load(Ordering::Acquire);
+
+        // Resuming allows background scans again.
+        svc.set_background_scan_paused(false);
+        assert!(!svc.is_background_scan_paused());
+        trigger_direct_intranet_scan(dummy_sock, svc.state.clone(), false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while svc.state.direct_scan_runs.load(Ordering::Acquire) <= runs_after_manual {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background direct scan resumes after unpausing");
+
+        svc.shutdown();
     }
 
     #[test]
@@ -3023,6 +3152,10 @@ mod tests {
             direct_scan_ports: RwLock::new(vec![DEFAULT_DIRECT_PORT]),
             scan_in_progress: AtomicBool::new(false),
             rescan_requested: AtomicBool::new(false),
+            manual_rescan_requested: AtomicBool::new(false),
+            background_scan_paused: AtomicBool::new(false),
+            #[cfg(test)]
+            direct_scan_runs: std::sync::atomic::AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
             multicast_target: None,
@@ -3187,6 +3320,10 @@ mod tests {
             direct_scan_ports: RwLock::new(vec![DEFAULT_DIRECT_PORT]),
             scan_in_progress: AtomicBool::new(false),
             rescan_requested: AtomicBool::new(false),
+            manual_rescan_requested: AtomicBool::new(false),
+            background_scan_paused: AtomicBool::new(false),
+            #[cfg(test)]
+            direct_scan_runs: std::sync::atomic::AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
             multicast_target: None,

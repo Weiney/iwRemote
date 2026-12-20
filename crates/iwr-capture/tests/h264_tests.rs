@@ -75,6 +75,29 @@ fn software_ipcm_h264_encodes_valid_annex_b_idr_deltas_unchanged_skips_and_resiz
     assert_eq!(scan_annex_b_nal_types(annex_bp), vec![7, 8, 5]);
 }
 
+#[test]
+fn h264_skips_full_frame_png_settle_above_megapixel_budget() {
+    let mut enc = H264StreamEncoder::new_software();
+    let q = h264_quality(QualityPreset::Hd, None, None);
+    let t0 = Instant::now();
+
+    // 1920x1080 = 2.07 MP > H264_MAX_LOSSLESS_SETTLE_PIXELS (1 MP) -> must not schedule full-frame PNG settle
+    let hd = render_synthetic_rgba(1920, 1080, 0);
+    let encoded = enc
+        .encode_next(&hd, &q, 1000, 60, false, true, t0)
+        .expect("encode 1080p")
+        .expect("emit 1080p IDR");
+    assert_eq!(encoded.codec, VIDEO_CODEC_H264);
+    assert!(
+        !enc.has_pending_lossless_settle(),
+        "high-res H.264 frames (>1 MP) must skip full-screen PNG settle"
+    );
+    assert!(enc
+        .encode_lossless_settle_if_due(&hd, true, true, t0 + Duration::from_secs(1))
+        .expect("settle check")
+        .is_none());
+}
+
 #[cfg(target_os = "macos")]
 mod macos_vt_tests {
     use super::*;
@@ -371,6 +394,88 @@ mod macos_vt_tests {
         assert_eq!(flags2, H264_FLAG_KEYFRAME);
 
         let dims = verify_annex_b_sequence_decodes_via_videotoolbox(&[ab0, ab1, ab2]);
+        assert_eq!(dims, vec![(640, 360), (640, 360), (640, 360)]);
+    }
+
+    #[test]
+    fn macos_videotoolbox_zero_copy_native_cvpixelbuffer_encodes_async_and_decodes() {
+        use iwr_capture::macos_vt_h264::MacosVtH264Encoder;
+        use iwr_capture::MacosPixelBuffer;
+
+        #[link(name = "CoreVideo", kind = "framework")]
+        extern "C" {
+            fn CVPixelBufferCreate(
+                allocator: *const c_void,
+                width: usize,
+                height: usize,
+                pixel_format_type: u32,
+                pixel_buffer_attributes: *const c_void,
+                pixel_buffer_out: *mut *mut c_void,
+            ) -> i32;
+            fn CVPixelBufferLockBaseAddress(pb: *mut c_void, flags: u64) -> i32;
+            fn CVPixelBufferUnlockBaseAddress(pb: *mut c_void, flags: u64) -> i32;
+            fn CVPixelBufferGetBaseAddress(pb: *mut c_void) -> *mut c_void;
+            fn CVPixelBufferGetBytesPerRow(pb: *mut c_void) -> usize;
+        }
+
+        const K_BGRA: u32 = 0x4247_5241;
+        let make_pb = |seed: u8| -> MacosPixelBuffer {
+            let mut raw: *mut c_void = null_mut();
+            let rc = unsafe { CVPixelBufferCreate(null(), 640, 360, K_BGRA, null(), &mut raw) };
+            assert_eq!(rc, 0);
+            assert!(!raw.is_null());
+            assert_eq!(unsafe { CVPixelBufferLockBaseAddress(raw, 0) }, 0);
+            let base = unsafe { CVPixelBufferGetBaseAddress(raw) }.cast::<u8>();
+            let bpr = unsafe { CVPixelBufferGetBytesPerRow(raw) };
+            for y in 0..360usize {
+                let row = unsafe { std::slice::from_raw_parts_mut(base.add(y * bpr), 640 * 4) };
+                for x in 0..640usize {
+                    let off = x * 4;
+                    row[off] = (x as u8).wrapping_add(seed);
+                    row[off + 1] = (y as u8).wrapping_add(seed);
+                    row[off + 2] = seed.wrapping_mul(17);
+                    row[off + 3] = 255;
+                }
+            }
+            assert_eq!(unsafe { CVPixelBufferUnlockBaseAddress(raw, 0) }, 0);
+            // Retain via public-facing FFI helper and release our original Create ref.
+            let mut enc_buf = RawRgbaFrame::default();
+            let wrapped = unsafe {
+                // SAFETY: `raw` is a newly created +1 CVPixelBuffer; clone via MacosPixelBuffer then release `raw`.
+                let ptr = raw;
+                let res = MacosPixelBuffer::retain_raw(ptr)
+                    .expect("retain CVPixelBuffer");
+                CFRelease(ptr);
+                res
+            };
+            wrapped.copy_to_rgba(&mut enc_buf).expect("copy_to_rgba ok");
+            assert_eq!((enc_buf.width, enc_buf.height), (640, 360));
+            wrapped
+        };
+
+        let pb0 = make_pb(1);
+        let pb1 = make_pb(5);
+        let pb2 = make_pb(9);
+
+        let mut vt = MacosVtH264Encoder::new().expect("VT encoder");
+        let (f0, ab0) = vt
+            .encode_pixel_buffer(&pb0, 12_000, 60, true)
+            .expect("zero-copy IDR")
+            .expect("must emit IDR");
+        assert_ne!(f0 & H264_FLAG_KEYFRAME, 0);
+        let (f1, ab1) = vt
+            .encode_pixel_buffer(&pb1, 12_000, 60, false)
+            .expect("zero-copy delta 1")
+            .expect("must emit delta 1");
+        assert_eq!(f1, 0);
+        let (f2, ab2) = vt
+            .encode_pixel_buffer(&pb2, 12_000, 60, false)
+            .expect("zero-copy delta 2")
+            .expect("must emit delta 2");
+        assert_eq!(f2, 0);
+        vt.flush();
+
+        let dims = verify_annex_b_sequence_decodes_via_videotoolbox(&[&ab0, &ab1, &ab2]);
         assert_eq!(dims, vec![(640, 360), (640, 360), (640, 360)]);
     }
 }

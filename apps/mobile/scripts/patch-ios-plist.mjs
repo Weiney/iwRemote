@@ -2037,7 +2037,7 @@ function readMobileAppVersion() {
   } catch {
     // fallback below
   }
-  return "3.1.2";
+  return "3.1.3";
 }
 
 /**
