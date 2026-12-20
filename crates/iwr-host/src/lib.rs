@@ -387,6 +387,10 @@ impl HostRuntime {
         self.inner.has_active_control_sessions()
     }
 
+    pub fn snug_power_assertion_wanted(&self) -> bool {
+        self.inner.snug_writer.last_snug_assertion_wanted()
+    }
+
     pub fn recorded_input_ops(&self) -> Vec<RecordedInputOp> {
         self.inner.recorded_input_ops()
     }

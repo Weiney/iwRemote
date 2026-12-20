@@ -167,6 +167,7 @@ export interface CtlHello {
   client: HelloClientInfo;
   mode: SessionMode;
   viewport?: ClientViewportInfo;
+  preferVirtualDisplay?: boolean;
 }
 
 export interface HelloHostInfo {

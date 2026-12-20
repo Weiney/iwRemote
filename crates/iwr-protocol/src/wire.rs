@@ -288,6 +288,8 @@ pub struct CtlHello {
     pub mode: SessionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<ClientViewportInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_virtual_display: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

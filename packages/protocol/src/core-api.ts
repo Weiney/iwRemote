@@ -157,6 +157,8 @@ export interface DirectControllerPeerOptions {
   enableTextFocus?: boolean;
   /** Optional output resolution scale in permille (250..1000; absent = 1000 native). */
   outputScalePermille?: number;
+  /** Optional explicit preference for attaching to a virtual/Snug display on connect (`ctl-hello.preferVirtualDisplay`). */
+  preferVirtualDisplay?: boolean;
   /** Optional override for advertising `h264Codec` in `stream-caps` (defaults to WebCodecs runtime detection). */
   enableH264Codec?: boolean;
   /** Defaults to `globalThis.WebSocket`. */
