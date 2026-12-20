@@ -1,6 +1,6 @@
 {
   "name": "@iwr/ui",
-  "version": "3.1.3",
+  "version": "3.1.4",
   "private": true,
   "type": "module",
   "description": "iwRemote Container-Query UI, Canvas viewer, touch/trackpad engine, and PTY terminal",

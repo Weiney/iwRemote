@@ -82,8 +82,22 @@ describe("localStorageKV", () => {
 
     expect(
       normalizePersistedViewer(
-        { scaleMode: "original", showStats: true, touchMode: "snug", keyboardPopupMode: "pill", outputScalePermille: 500 },
-        { scaleMode: "fit", showStats: false, touchMode: "touchpad", keyboardPopupMode: "auto", outputScalePermille: 1000 },
+        {
+          scaleMode: "original",
+          showStats: true,
+          touchMode: "snug",
+          keyboardPopupMode: "pill",
+          outputScalePermille: 500,
+          shortcutGrabEnabled: false,
+        },
+        {
+          scaleMode: "fit",
+          showStats: false,
+          touchMode: "touchpad",
+          keyboardPopupMode: "auto",
+          outputScalePermille: 1000,
+          shortcutGrabEnabled: true,
+        },
       ),
     ).toEqual({
       scaleMode: "original",
@@ -91,12 +105,20 @@ describe("localStorageKV", () => {
       touchMode: "inertial",
       keyboardPopupMode: "pill",
       outputScalePermille: 500,
+      shortcutGrabEnabled: false,
     });
 
     expect(
       normalizePersistedViewer(
         { scaleMode: "original", showStats: true, touchMode: "snug", keyboardPopupMode: "invalid", outputScalePermille: 999 },
-        { scaleMode: "fit", showStats: false, touchMode: "touchpad", keyboardPopupMode: "auto", outputScalePermille: 1000 },
+        {
+          scaleMode: "fit",
+          showStats: false,
+          touchMode: "touchpad",
+          keyboardPopupMode: "auto",
+          outputScalePermille: 1000,
+          shortcutGrabEnabled: true,
+        },
       ),
     ).toEqual({
       scaleMode: "original",
@@ -104,6 +126,7 @@ describe("localStorageKV", () => {
       touchMode: "inertial",
       keyboardPopupMode: "auto",
       outputScalePermille: 1000,
+      shortcutGrabEnabled: true,
     });
   });
 });

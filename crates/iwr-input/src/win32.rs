@@ -1079,18 +1079,15 @@ impl InputBackend for Win32InputBackend {
             }
         }
         let chord = special_action_chord(Platform::Windows, action);
-        let mut batch = Vec::with_capacity(chord.len() * 2);
-        for &code in chord {
-            if let Some(inp) = make_scancode_input(code, true) {
-                batch.push(inp);
-            }
-        }
-        for &code in chord.iter().rev() {
-            if let Some(inp) = make_scancode_input(code, false) {
-                batch.push(inp);
-            }
-        }
-        send_inputs(&batch);
+        crate::emit_paced_special_chord(
+            chord,
+            |code, down| {
+                if let Some(inp) = make_scancode_input(code, down) {
+                    send_inputs(&[inp]);
+                }
+            },
+            std::thread::sleep,
+        );
     }
 
     fn reset_caps_lock(&self) {

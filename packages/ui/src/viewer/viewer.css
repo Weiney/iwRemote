@@ -265,6 +265,79 @@
   white-space: nowrap;
 }
 
+.iwr-viewer .iwr-shortcut-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--iwr-ease-out),
+    border-color 150ms var(--iwr-ease-out),
+    color 150ms var(--iwr-ease-out),
+    transform 120ms var(--iwr-ease-out);
+}
+
+.iwr-viewer .iwr-shortcut-pill:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.iwr-viewer .iwr-shortcut-pill:active {
+  transform: scale(0.96);
+}
+
+.iwr-viewer .iwr-shortcut-pill:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(244, 244, 245, 0.72);
+}
+
+.iwr-viewer .iwr-shortcut-pill--active {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(16, 185, 129, 0.36);
+  color: #6ee7b7;
+}
+
+.iwr-viewer .iwr-shortcut-pill--active:hover {
+  background: rgba(16, 185, 129, 0.26);
+  color: #a7f3d0;
+}
+
+.iwr-viewer .iwr-shortcut-pill--paused {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #94a3b8;
+}
+
+.iwr-viewer .iwr-shortcut-pill--warn {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #fcd34d;
+}
+
+.iwr-viewer .iwr-shortcut-pill--warn:hover {
+  background: rgba(245, 158, 11, 0.28);
+  color: #fde68a;
+}
+
+.iwr-viewer .iwr-shortcut-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
 .iwr-viewer .iwr-toolbtn {
   position: relative;
   display: inline-flex;

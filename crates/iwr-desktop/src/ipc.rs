@@ -328,6 +328,22 @@ pub enum DesktopUiCmd {
         webview_id: String,
         fullscreen: bool,
     },
+    UpdateViewerShortcutGrab {
+        webview_id: String,
+        enabled: Option<bool>,
+        capture_eligible: Option<bool>,
+        paused_by_escape: Option<bool>,
+    },
+    ViewerNativeKeyBatch {
+        webview_id: String,
+        events: Vec<crate::shortcut_grab::NativeKeyPayload>,
+    },
+    ShortcutGrabEscapeToggled {
+        webview_id: String,
+    },
+    ShortcutGrabTapTimeout {
+        webview_id: Option<String>,
+    },
     OpenViewerWindow {
         session_id: String,
     },
@@ -1327,6 +1343,9 @@ impl IpcRouter {
                                         touch_mode: Some(prev_settings.viewer.touch_mode),
                                         keyboard_popup_mode: Some(
                                             prev_settings.viewer.keyboard_popup_mode,
+                                        ),
+                                        shortcut_grab_enabled: Some(
+                                            prev_settings.viewer.shortcut_grab_enabled,
                                         ),
                                     }),
                                     close_behavior: Some(prev_settings.close_behavior),
@@ -2375,6 +2394,18 @@ impl IpcRouter {
                 self.emit_ui_cmd(DesktopUiCmd::SetFullscreen {
                     webview_id: webview_id.to_string(),
                     fullscreen: on,
+                });
+                Ok(json!({ "ok": true }))
+            }
+            "viewer.setShortcutGrabState" => {
+                let enabled = params.get("enabled").and_then(Value::as_bool);
+                let capture_eligible = params.get("captureEligible").and_then(Value::as_bool);
+                let paused_by_escape = params.get("pausedByEscape").and_then(Value::as_bool);
+                self.emit_ui_cmd(DesktopUiCmd::UpdateViewerShortcutGrab {
+                    webview_id: webview_id.to_string(),
+                    enabled,
+                    capture_eligible,
+                    paused_by_escape,
                 });
                 Ok(json!({ "ok": true }))
             }
@@ -6014,6 +6045,70 @@ mod tests {
             )
             .ok
         );
+
+        router.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewer_set_shortcut_grab_state_dispatches_ui_cmd_and_persists_setting_default() {
+        let dir = temp_ipc_dir("shortcut-grab-ipc");
+        let dl_dir = dir.join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let cfg = IpcRouterConfig {
+            data_dir: dir.clone(),
+            port_override: Some(0),
+            lan_bind_port: 0,
+            download_dir: dl_dir,
+            initial_deep_link: None,
+            auto_accept: false,
+            fake_vdd: true,
+            fake_windows: true,
+            fake_capture: true,
+            fake_input_log: None,
+            fake_clipboard: true,
+            manage_os_autostart: false,
+        };
+        let emitted: Arc<Mutex<Vec<DesktopUiCmd>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_cb = emitted.clone();
+        let ui_cb: UiCommandCallback = Arc::new(move |cmd| {
+            emitted_cb.lock().unwrap().push(cmd);
+        });
+        let router = IpcRouter::start(cfg, None, Some(ui_cb)).expect("start router");
+
+        // Default shortcutGrabEnabled must be true
+        let settings_res = router.handle_rpc_json(
+            "viewer-sg",
+            &json!({ "id": 1, "method": "settings.get", "params": {} }).to_string(),
+        );
+        assert!(settings_res.ok);
+        assert_eq!(
+            settings_res.result.unwrap()["viewer"]["shortcutGrabEnabled"],
+            json!(true)
+        );
+
+        let grab_res = router.handle_rpc_json(
+            "viewer-sg",
+            &json!({
+                "id": 2,
+                "method": "viewer.setShortcutGrabState",
+                "params": {
+                    "enabled": true,
+                    "captureEligible": true,
+                    "pausedByEscape": false,
+                }
+            })
+            .to_string(),
+        );
+        assert!(grab_res.ok, "{:?}", grab_res.error);
+        let cmds = emitted.lock().unwrap();
+        assert!(cmds.contains(&DesktopUiCmd::UpdateViewerShortcutGrab {
+            webview_id: "viewer-sg".to_string(),
+            enabled: Some(true),
+            capture_eligible: Some(true),
+            paused_by_escape: Some(false),
+        }));
+        drop(cmds);
 
         router.shutdown();
         let _ = fs::remove_dir_all(&dir);

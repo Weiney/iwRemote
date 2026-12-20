@@ -40,8 +40,14 @@ export function normalizePersistedViewer(
 ): Settings["viewer"] {
   const basePopupMode = normalizeKeyboardPopupMode(base.keyboardPopupMode, "auto");
   const baseScalePermille = normalizeOutputScalePermille(base.outputScalePermille, 1000);
+  const baseShortcutGrab = base.shortcutGrabEnabled ?? true;
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return { ...base, keyboardPopupMode: basePopupMode, outputScalePermille: baseScalePermille };
+    return {
+      ...base,
+      keyboardPopupMode: basePopupMode,
+      outputScalePermille: baseScalePermille,
+      shortcutGrabEnabled: baseShortcutGrab,
+    };
   }
   const v = raw as Record<string, unknown>;
   return {
@@ -53,6 +59,8 @@ export function normalizePersistedViewer(
     touchMode: normalizeTouchMode(v.touchMode, base.touchMode),
     keyboardPopupMode: normalizeKeyboardPopupMode(v.keyboardPopupMode, basePopupMode),
     outputScalePermille: normalizeOutputScalePermille(v.outputScalePermille, baseScalePermille),
+    shortcutGrabEnabled:
+      typeof v.shortcutGrabEnabled === "boolean" ? v.shortcutGrabEnabled : baseShortcutGrab,
   };
 }
 
