@@ -616,4 +616,95 @@ describe("DirectControllerPeer handshake & fingerprint pinning", () => {
     expect(unpinnedClosed).toEqual(["fingerprint_mismatch"]);
     expect(unpinnedHost.receivedControl).toEqual([]);
   });
+
+  it("Layer 2 pre-password guard: blocks self_connection and reciprocal_control in control/view modes without sending auth frames, while allowing file/terminal", async () => {
+    // 1. Self-connection in control & view modes aborts pre-password with zero auth frames
+    for (const mode of ["control", "view"] as const) {
+      const host = createMockDirectHost();
+      const peer = createControllerPeer({
+        target: { addr: host.addr },
+        client: {
+          id: "0123456789abcdef",
+          name: "Desktop-Self",
+          platform: "macos",
+          hostFingerprint: host.identity.fingerprint.toUpperCase(),
+        },
+        mode,
+        password: TEST_PASSWORD,
+        WebSocketImpl: host.WebSocketImpl,
+      });
+      cleanups.push(() => peer.close());
+
+      const authFails: AuthFailReason[] = [];
+      const closedReasons: string[] = [];
+      const verified: string[] = [];
+      peer.on("auth-failed", (r) => authFails.push(r));
+      peer.on("closed", (r) => closedReasons.push(r));
+      peer.on("host-verified", (h) => verified.push(h.fingerprint));
+      peer.start();
+
+      await waitFor(() => closedReasons.length === 1);
+      expect(authFails).toEqual(["self_connection"]);
+      expect(closedReasons).toEqual(["self_connection"]);
+      expect(verified).toEqual([]);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(host.receivedControl).toEqual([]);
+    }
+
+    // 2. Reciprocal-control in control & view modes aborts pre-password with zero auth frames
+    for (const mode of ["control", "view"] as const) {
+      const host = createMockDirectHost();
+      const peer = createControllerPeer({
+        target: { addr: host.addr },
+        client: {
+          id: "0123456789abcdef",
+          name: "Desktop-A",
+          platform: "windows",
+          hostFingerprint: "1122334455667788",
+        },
+        mode,
+        password: TEST_PASSWORD,
+        isInboundDesktopController: (fp) => fp === host.identity.fingerprint,
+        WebSocketImpl: host.WebSocketImpl,
+      });
+      cleanups.push(() => peer.close());
+
+      const authFails: AuthFailReason[] = [];
+      const closedReasons: string[] = [];
+      peer.on("auth-failed", (r) => authFails.push(r));
+      peer.on("closed", (r) => closedReasons.push(r));
+      peer.start();
+
+      await waitFor(() => closedReasons.length === 1);
+      expect(authFails).toEqual(["reciprocal_control"]);
+      expect(closedReasons).toEqual(["reciprocal_control"]);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(host.receivedControl).toEqual([]);
+    }
+
+    // 3. File and Terminal modes are NEVER blocked by self_connection or reciprocal_control
+    for (const mode of ["file", "terminal"] as const) {
+      const host = createMockDirectHost();
+      const verifiedFps: string[] = [];
+      const peer = createControllerPeer({
+        target: { addr: host.addr },
+        client: {
+          id: "0123456789abcdef",
+          name: "Desktop-Self",
+          platform: "linux",
+          hostFingerprint: host.identity.fingerprint,
+        },
+        mode,
+        password: TEST_PASSWORD,
+        isInboundDesktopController: () => true,
+        WebSocketImpl: host.WebSocketImpl,
+      });
+      cleanups.push(() => peer.close());
+      peer.on("host-verified", (h) => verifiedFps.push(h.fingerprint));
+      peer.start();
+
+      await waitFor(() => peer.state === "connected");
+      expect(verifiedFps).toEqual([host.identity.fingerprint]);
+    }
+  });
 });

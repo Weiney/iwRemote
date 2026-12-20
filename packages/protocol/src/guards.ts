@@ -71,6 +71,8 @@ const FAIL_REASONS: readonly AuthFailReason[] = [
   "timeout",
   "disabled",
   "busy",
+  "reciprocal_control",
+  "self_connection",
 ];
 const SPECIALS: readonly SpecialAction[] = [
   "ctrl-alt-del",
@@ -163,10 +165,20 @@ export function parseJson(raw: string): unknown {
 }
 
 export function isFingerprint(v: unknown): v is string {
-  return typeof v === "string" && FINGERPRINT_REGEX.test(v.toLowerCase());
+  return typeof v === "string" && FINGERPRINT_REGEX.test(v.trim().toLowerCase());
 }
 
-function parseClientInfo(v: unknown): HelloClientInfo | null {
+export function normalizeFingerprint(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const norm = v.trim().toLowerCase();
+  return FINGERPRINT_REGEX.test(norm) ? norm : undefined;
+}
+
+export function isDesktopScreenMode(mode: SessionMode): boolean {
+  return mode === "control" || mode === "view";
+}
+
+export function parseClientInfo(v: unknown): HelloClientInfo | null {
   if (
     !isObj(v) ||
     typeof v.id !== "string" ||
@@ -178,7 +190,13 @@ function parseClientInfo(v: unknown): HelloClientInfo | null {
   ) {
     return null;
   }
-  return { id: v.id, name: v.name.slice(0, 256), platform: v.platform };
+  const hostFingerprint = normalizeFingerprint(v.hostFingerprint);
+  return {
+    id: v.id,
+    name: v.name.slice(0, 256),
+    platform: v.platform,
+    ...(hostFingerprint ? { hostFingerprint } : {}),
+  };
 }
 
 export function parseCtlHello(v: unknown): CtlHello | null {

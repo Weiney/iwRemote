@@ -111,7 +111,7 @@ describe("devices (全部 | 局域网在线 | 地址簿 | 最近连接)", () => 
     const dialog = screen.getByRole("dialog");
     await user.type(within(dialog).getByLabelText("备注名"), "办公室工作站");
     await user.type(within(dialog).getByLabelText("目标地址"), "192.168.1.120:21120");
-    await user.type(within(dialog).getByLabelText("设备指纹"), "a1b2c3d4e5f60718");
+    await user.type(within(dialog).getByLabelText("设备指纹"), "b2c3d4e5f6071829");
     await user.type(within(dialog).getByLabelText("说明"), "工位电脑");
     await user.click(within(dialog).getByRole("button", { name: "保存" }));
 
@@ -121,7 +121,7 @@ describe("devices (全部 | 局域网在线 | 地址簿 | 最近连接)", () => 
     expect(savedBook).toHaveLength(1);
     expect(savedBook[0]).toMatchObject({
       addr: "192.168.1.120:21120",
-      fingerprint: "a1b2c3d4e5f60718",
+      fingerprint: "b2c3d4e5f6071829",
       alias: "办公室工作站",
       note: "工位电脑",
     });
@@ -130,7 +130,7 @@ describe("devices (全部 | 局域网在线 | 地址簿 | 最近连接)", () => 
     await waitFor(() => expect(a.mock.viewerOpened).toHaveLength(1));
     expect(a.mock.viewerOpened[0]).toMatchObject({
       addr: "192.168.1.120:21120",
-      expectedFingerprint: "a1b2c3d4e5f60718",
+      expectedFingerprint: "b2c3d4e5f6071829",
     });
   });
 

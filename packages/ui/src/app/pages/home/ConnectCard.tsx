@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } 
 import { ArrowRight, ChevronDown, ChevronRight, FolderOpen, Link2, Loader2, MonitorSmartphone, QrCode, Radio, RefreshCw, X } from "lucide-react";
 import {
   DEFAULT_DIRECT_PORT,
+  isDesktopScreenMode,
   normalizeHostAddr,
   parseConnectLink,
   type ConnectLinkData,
@@ -18,7 +19,8 @@ import { useT } from "../../../shared/i18n";
 import { SegmentedControl, SmoothAccordion, StatusPill, type SegmentOption } from "../../../shared/primitives";
 import { IconButton, PlatformIcon, Switch } from "../../components";
 import { shortFingerprint } from "../../format";
-import { SettingsContext, useAddressBook, useLanPeers, useRecents } from "../../hooks";
+import { SettingsContext, useAddressBook, useLanPeers, useLoopGuard, useRecents } from "../../hooks";
+import { loopGuardErrorKey, type LoopGuardBlockReason } from "../../loopGuard";
 import { hasSavedConnectionPassword, resolveSavedConnectionPassword } from "../../savedPasswordAuth";
 import { MobileDeviceLiveBadge, MobileDeviceResumeButton } from "../../MobileDeviceLiveBadge";
 import { useMobileSessions } from "../../mobileSessionTypes";
@@ -57,6 +59,19 @@ export function ConnectCard({
   const { peers: lanPeers, probing, probe } = useLanPeers();
   const [recents, reloadRecents] = useRecents();
   const [book] = useAddressBook();
+  const { getPeerGuardStatus } = useLoopGuard();
+
+  const renderPeerGuardBadge = (guard: LoopGuardBlockReason | null) => {
+    if (!guard) return null;
+    return (
+      <span
+        className={guard === "reciprocal_control" ? "iwr-tag iwr-tag--warn" : "iwr-tag"}
+        data-testid="peer-guard-badge"
+      >
+        {t(guard === "reciprocal_control" ? "app.devices.controllingThisDevice" : "app.devices.thisDevice")}
+      </span>
+    );
+  };
 
   const [addrInput, setAddrInput] = useState("");
   const [altAddrs, setAltAddrs] = useState<string[] | undefined>(undefined);
@@ -932,12 +947,15 @@ export function ConnectCard({
                             })
                           : [];
                         const primaryLive = liveList[0];
+                        const peerGuard = getPeerGuardStatus(p.fingerprint);
+                        const desktopBlocked = Boolean(peerGuard && isDesktopScreenMode(mode));
                         return (
                           <li key={p.fingerprint} className="iwr-list__item">
                             <button
                               type="button"
                               className="iwr-list__main"
-                              disabled={busy}
+                              disabled={busy || desktopBlocked}
+                              title={desktopBlocked && peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined}
                               onClick={() => void connectLanPeer(p)}
                             >
                               <span className="iwr-device-avatar">
@@ -946,6 +964,7 @@ export function ConnectCard({
                               <div className="iwr-list__meta iwr-list__meta--inline">
                                 <div className="iwr-list__name-row">
                                   <span className="iwr-list__name">{displayName}</span>
+                                  {renderPeerGuardBadge(peerGuard)}
                                   <MobileDeviceLiveBadge sessions={liveList} />
                                 </div>
                                 <div className="iwr-list__sub-row">
@@ -1015,15 +1034,24 @@ export function ConnectCard({
                             })
                           : [];
                         const primaryLive = liveList[0];
+                        const peerGuard = getPeerGuardStatus(r.fingerprint);
+                        const desktopBlocked = Boolean(peerGuard && isDesktopScreenMode(mode));
                         return (
                         <li key={r.addr} className="iwr-list__item">
-                          <button type="button" className="iwr-list__main" disabled={busy} onClick={() => void connectRecent(r)}>
+                          <button
+                            type="button"
+                            className="iwr-list__main"
+                            disabled={busy || desktopBlocked}
+                            title={desktopBlocked && peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined}
+                            onClick={() => void connectRecent(r)}
+                          >
                             <span className="iwr-device-avatar">
                               <PlatformIcon platform={r.platform} size={16} />
                             </span>
                             <div className="iwr-list__meta iwr-list__meta--inline">
                               <div className="iwr-list__name-row">
                                 <span className="iwr-list__name">{displayName}</span>
+                                {renderPeerGuardBadge(peerGuard)}
                                 <MobileDeviceLiveBadge sessions={liveList} />
                               </div>
                               <div className="iwr-list__sub-row">
@@ -1252,19 +1280,25 @@ export function ConnectCard({
                           addrs: p.addrs,
                           fallbackName: p.name,
                         });
+                        const peerGuard = getPeerGuardStatus(p.fingerprint);
+                        const desktopBlocked = Boolean(peerGuard && isDesktopScreenMode(mode));
                         return (
                           <li key={p.fingerprint} className="iwr-list__item">
                             <button
                               type="button"
                               className="iwr-list__main"
-                              disabled={busy}
+                              disabled={busy || desktopBlocked}
+                              title={desktopBlocked && peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined}
                               onClick={() => void connectLanPeer(p)}
                             >
                               <span className="iwr-device-avatar">
                                 <PlatformIcon platform={p.platform} size={13} />
                               </span>
                               <div className="iwr-list__meta iwr-list__meta--inline">
-                                <span className="iwr-list__name">{displayName}</span>
+                                <div className="iwr-list__name-row">
+                                  <span className="iwr-list__name">{displayName}</span>
+                                  {renderPeerGuardBadge(peerGuard)}
+                                </div>
                                 <div className="iwr-list__sub-row">
                                   <span className="iwr-list__sub iwr-tabular">{primary}</span>
                                   <span className="iwr-list__fp iwr-tabular">{shortFingerprint(p.fingerprint)}</span>
@@ -1307,14 +1341,25 @@ export function ConnectCard({
                         altAddrs: r.altAddrs,
                         fallbackName: r.name,
                       });
+                      const peerGuard = getPeerGuardStatus(r.fingerprint);
+                      const desktopBlocked = Boolean(peerGuard && isDesktopScreenMode(mode));
                       return (
                       <li key={r.addr} className="iwr-list__item">
-                        <button type="button" className="iwr-list__main" disabled={busy} onClick={() => void connectRecent(r)}>
+                        <button
+                          type="button"
+                          className="iwr-list__main"
+                          disabled={busy || desktopBlocked}
+                          title={desktopBlocked && peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined}
+                          onClick={() => void connectRecent(r)}
+                        >
                           <span className="iwr-device-avatar">
                             <PlatformIcon platform={r.platform} size={13} />
                           </span>
                           <div className="iwr-list__meta iwr-list__meta--inline">
-                            <span className="iwr-list__name">{displayName}</span>
+                            <div className="iwr-list__name-row">
+                              <span className="iwr-list__name">{displayName}</span>
+                              {renderPeerGuardBadge(peerGuard)}
+                            </div>
                             <div className="iwr-list__sub-row">
                               <span className="iwr-list__sub iwr-tabular">{r.addr}</span>
                               {r.fingerprint ? (

@@ -6,8 +6,10 @@ import { useCallback, useEffect, useReducer, useRef } from "react";
 import {
   CloseReasons,
   DEFAULT_DIRECT_PORT,
+  isDesktopScreenMode,
   normalizeHostAddr,
   randomId,
+  type ActiveHostSession,
   type AddressBookEntry,
   type AuthFailReason,
   type AuthRequiredInfo,
@@ -27,6 +29,7 @@ import {
 } from "@iwr/protocol";
 import { useAdapter, usePeerFactory } from "../shared/context";
 import { findMatchingBookEntry } from "../shared/deviceIdentity";
+import { getInboundDesktopControllerFingerprints } from "../app/loopGuard";
 import {
   createReconnectController,
   isReconnectableCloseReason,
@@ -347,7 +350,7 @@ export function useViewerSession(sessionId: string): ViewerSession {
   const [state, dispatch] = useReducer(reducer, initial);
   const takeRef = useRef<{
     sessionId: string;
-    promise: Promise<[ViewerParams | null, Settings | null, AddressBookEntry[]]>;
+    promise: Promise<[ViewerParams | null, Settings | null, AddressBookEntry[], ActiveHostSession[]]>;
   } | null>(null);
   // The live peer survives StrictMode's simulated unmount/remount; really closed one tick after unmount.
   const liveRef = useRef<{ params: ViewerParams; peer: IControllerPeer } | null>(null);
@@ -356,6 +359,7 @@ export function useViewerSession(sessionId: string): ViewerSession {
   const reconnectCtrlRef = useRef<ReconnectController | null>(null);
   const resumeTokenRef = useRef<ResumeTokenRecord | null>(null);
   const verifiedFpRef = useRef<string | null>(null);
+  const inboundDesktopControllersRef = useRef<Set<string>>(new Set());
   const lastLifecycleResumeAtRef = useRef<number>(0);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const passwordRef = useRef<string | undefined>(undefined);
@@ -398,11 +402,20 @@ export function useViewerSession(sessionId: string): ViewerSession {
           adapter.takeViewerParams(sessionId).catch(() => null),
           adapter.getSettings().catch(() => null),
           adapter.listAddressBook().catch(() => [] as AddressBookEntry[]),
+          adapter.host ? adapter.host.listSessions().catch(() => [] as ActiveHostSession[]) : Promise.resolve([] as ActiveHostSession[]),
         ]),
       };
     }
-    void takeRef.current.promise.then(([params, settings, addressBook]) => {
+    let sessionsPushed = false;
+    const offSessions = adapter.host?.onSessions((sessions) => {
+      sessionsPushed = true;
+      inboundDesktopControllersRef.current = getInboundDesktopControllerFingerprints(sessions);
+    });
+    void takeRef.current.promise.then(([params, settings, addressBook, hostSessions]) => {
       if (!alive) return;
+      if (!sessionsPushed) {
+        inboundDesktopControllersRef.current = getInboundDesktopControllerFingerprints(hostSessions);
+      }
       passwordRef.current = params?.password;
       rememberPasswordRef.current = Boolean(params?.rememberPassword);
       if (!params && liveRef.current) {
@@ -419,6 +432,7 @@ export function useViewerSession(sessionId: string): ViewerSession {
       alive = false;
       offSettings();
       offBook?.();
+      offSessions?.();
     };
   }, [adapter, sessionId]);
 
@@ -455,6 +469,8 @@ export function useViewerSession(sessionId: string): ViewerSession {
           pinnedFingerprint: pinnedFp,
           resumeToken: resumeTokenRef.current,
           initialViewport,
+          isInboundDesktopController: (fp) =>
+            inboundDesktopControllersRef.current.has(fp.trim().toLowerCase()),
         }),
       );
       liveRef.current = { params, peer };
@@ -496,6 +512,21 @@ export function useViewerSession(sessionId: string): ViewerSession {
       const clientId = adapter.getClientIdentity().id;
 
       const offs = [
+        p.on("host-verified", (verifiedHost) => {
+          if (disposed || activePeerRef.current !== p) return;
+          const normFp = verifiedHost.fingerprint.trim().toLowerCase();
+          if (normFp) {
+            verifiedFpRef.current = normFp;
+            if (isDesktopScreenMode(params.mode)) {
+              void adapter
+                .reportViewerTarget?.(params.sessionId, {
+                  fingerprint: normFp,
+                  mode: params.mode,
+                })
+                .catch(() => {});
+            }
+          }
+        }),
         p.on("state", (st) => {
           if (disposed || activePeerRef.current !== p) return;
           if (isReconnectAttempt) {
@@ -582,6 +613,7 @@ export function useViewerSession(sessionId: string): ViewerSession {
           pendingRememberFpRef.current = null;
           pendingClearWithFpRef.current = false;
           resumeTokenRef.current = null;
+          void adapter.reportViewerTarget?.(params.sessionId, null).catch(() => {});
           ctrl.cancel();
           dispatch({ type: "auth-failed", reason });
         }),
@@ -603,11 +635,16 @@ export function useViewerSession(sessionId: string): ViewerSession {
           } else if (
             reason === CloseReasons.userHangup ||
             reason === CloseReasons.rejected ||
-            reason === CloseReasons.authFailed
+            reason === CloseReasons.authFailed ||
+            reason === CloseReasons.reciprocalControl ||
+            reason === CloseReasons.selfConnection
           ) {
             resumeTokenRef.current = null;
           }
-          if (leavingRef.current) return;
+          if (leavingRef.current) {
+            void adapter.reportViewerTarget?.(params.sessionId, null).catch(() => {});
+            return;
+          }
           const immediate =
             reason === "timeout" && Date.now() - lastLifecycleResumeAtRef.current < 2_000;
           const outcome = ctrl.handleDisconnect(reason, { immediate });
@@ -620,6 +657,7 @@ export function useViewerSession(sessionId: string): ViewerSession {
             }
             return;
           }
+          void adapter.reportViewerTarget?.(params.sessionId, null).catch(() => {});
           dispatch({ type: "closed", reason });
         }),
         p.on("host-info", (info) => {
@@ -771,6 +809,8 @@ export function useViewerSession(sessionId: string): ViewerSession {
             pinnedFingerprint: pinnedFp,
             resumeToken: resumeTokenRef.current,
             initialViewport,
+            isInboundDesktopController: (fp) =>
+              inboundDesktopControllersRef.current.has(fp.trim().toLowerCase()),
           }),
         );
         activePeerRef.current = attemptPeer;
@@ -798,6 +838,7 @@ export function useViewerSession(sessionId: string): ViewerSession {
       activeAttemptCleanupRef.current = null;
       closeTimer.current = setTimeout(() => {
         closeTimer.current = null;
+        void adapter.reportViewerTarget?.(params.sessionId, null).catch(() => {});
         if (activePeerRef.current && activePeerRef.current !== liveRef.current?.peer) {
           activePeerRef.current.close("user_hangup");
         }
@@ -945,14 +986,16 @@ export function useViewerSession(sessionId: string): ViewerSession {
     reconnectCtrlRef.current?.cancel();
     resumeTokenRef.current = null;
     verifiedFpRef.current = null;
+    void adapter.reportViewerTarget?.(sessionId, null).catch(() => {});
     adapter.closeViewer();
-  }, [adapter]);
+  }, [adapter, sessionId]);
 
   const hangupSilently = useCallback(() => {
     leavingRef.current = true;
     reconnectCtrlRef.current?.cancel();
     resumeTokenRef.current = null;
     verifiedFpRef.current = null;
+    void adapter.reportViewerTarget?.(sessionId, null).catch(() => {});
     const targetPeer = activePeerRef.current ?? peer;
     if (targetPeer && targetPeer.state !== "closed") {
       targetPeer.sendInput({ t: "reset" });
@@ -961,7 +1004,7 @@ export function useViewerSession(sessionId: string): ViewerSession {
     if (peer && peer !== targetPeer && peer.state !== "closed") {
       peer.close("user_hangup");
     }
-  }, [peer]);
+  }, [adapter, peer, sessionId]);
 
   const hangup = useCallback(() => {
     hangupSilently();

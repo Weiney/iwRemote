@@ -7,6 +7,7 @@ import {
   defaultSettings,
   fileSourceFromBlob,
   fromBase64,
+  normalizeFingerprint,
   normalizeMacAddr,
   parseConnectLink,
   randomId,
@@ -35,6 +36,7 @@ import {
   type PlatformAdapter,
   type PrivacyCurtainPolicy,
   type RecentEntry,
+  type SessionMode,
   type Settings,
   type Unsubscribe,
   type UpdateCheckResult,
@@ -70,6 +72,7 @@ export interface NativeBootInfo {
   platform?: Platform;
   appVersion?: string;
   clientId?: string;
+  hostFingerprint?: string;
   deviceName?: string;
   startMinimized?: boolean;
 }
@@ -403,6 +406,7 @@ export function createNativeDesktopAdapter(
 
   let clientId =
     typeof boot?.clientId === "string" && boot.clientId.length > 0 ? boot.clientId : randomId(8);
+  let hostFingerprint = normalizeFingerprint(boot?.hostFingerprint);
   let currentDeviceName =
     typeof boot?.deviceName === "string" && boot.deviceName.trim()
       ? boot.deviceName
@@ -469,6 +473,8 @@ export function createNativeDesktopAdapter(
         break;
       case "host:listen-status":
         if (isObj(payload)) {
+          const nextFp = normalizeFingerprint(payload.fingerprint);
+          if (nextFp) hostFingerprint = nextFp;
           listenStatusTopic.emit(payload as unknown as HostListenStatus);
         }
         break;
@@ -551,6 +557,10 @@ export function createNativeDesktopAdapter(
         }
         if (isObj(raw.settings) && typeof raw.settings.deviceName === "string" && raw.settings.deviceName.trim()) {
           currentDeviceName = raw.settings.deviceName;
+        }
+        if (isObj(raw.listenStatus)) {
+          const bootFp = normalizeFingerprint(raw.listenStatus.fingerprint);
+          if (bootFp) hostFingerprint = bootFp;
         }
       }
     } catch {
@@ -693,6 +703,7 @@ export function createNativeDesktopAdapter(
         id: clientId,
         name: currentDeviceName,
         platform,
+        ...(hostFingerprint ? { hostFingerprint } : {}),
       };
     },
 
@@ -739,6 +750,16 @@ export function createNativeDesktopAdapter(
     },
     takeViewerParams(sessionId: string) {
       return bridge.invoke<ViewerParams | null>("viewer.takeParams", { sessionId });
+    },
+    async reportViewerTarget(
+      sessionId: string,
+      target: { fingerprint: string; mode: SessionMode } | null,
+    ) {
+      const normalizedFp = target ? normalizeFingerprint(target.fingerprint) : undefined;
+      await bridge.invoke("viewer.reportTarget", {
+        sessionId,
+        ...(target && normalizedFp ? { fingerprint: normalizedFp, mode: target.mode } : { fingerprint: null }),
+      });
     },
     closeViewer() {
       void bridge.invoke("viewer.close").catch(() => {});

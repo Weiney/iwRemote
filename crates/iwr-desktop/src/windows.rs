@@ -411,6 +411,7 @@ fn build_init_script(router: &IpcRouter, mac_transparent: bool, start_minimized:
         "platform": Platform::current(),
         "appVersion": env!("CARGO_PKG_VERSION"),
         "clientId": router.client_id(),
+        "hostFingerprint": router.fingerprint(),
         "deviceName": router.device_name(),
         "startMinimized": start_minimized,
     });
@@ -3164,21 +3165,27 @@ impl WindowManager {
             macos_frame::set_dock_icon_visible(true);
             macos_frame::activate_app();
         }
-        let _ = self.spawn_window_with_webview(
-            target,
-            webview_id,
-            WindowKind::Viewer {
-                session_id: session_id.to_string(),
-            },
-            wb,
-            &route,
-            None,
-            InitialPlacement::CenteredDecorated {
-                anchor_x: ax,
-                anchor_y: ay,
-            },
-            true,
-        );
+        if self
+            .spawn_window_with_webview(
+                target,
+                webview_id.clone(),
+                WindowKind::Viewer {
+                    session_id: session_id.to_string(),
+                },
+                wb,
+                &route,
+                None,
+                InitialPlacement::CenteredDecorated {
+                    anchor_x: ax,
+                    anchor_y: ay,
+                },
+                true,
+            )
+            .is_err()
+        {
+            self.router.discard_pending_viewer(session_id);
+            self.router.clear_outbound_viewer_for_webview(&webview_id);
+        }
         self.sync_active_viewer_lan_throttle();
     }
 
@@ -3278,6 +3285,8 @@ impl WindowManager {
         };
         self.by_webview_id.remove(&managed.webview_id);
         self.router.abort_downloads_for_webview(&managed.webview_id);
+        self.router
+            .clear_outbound_viewer_for_webview(&managed.webview_id);
         match managed.kind {
             WindowKind::Main => return true,
             WindowKind::TrayPopover => {}

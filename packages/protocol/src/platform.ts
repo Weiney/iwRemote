@@ -369,6 +369,11 @@ export interface PlatformAdapter {
   // --- viewer lifecycle -----------------------------------------------------
   openViewer(params: ViewerParams): Promise<void>;
   takeViewerParams(sessionId: string): Promise<ViewerParams | null>;
+  /** Reports (or clears with `null`) the verified remote host target for this viewer window so the local host can enforce reciprocal-control guards. */
+  reportViewerTarget?(
+    sessionId: string,
+    target: { fingerprint: string; mode: SessionMode } | null,
+  ): Promise<void>;
   closeViewer(): void;
   setFullscreen(on: boolean): Promise<void>;
   setScreenOrientation?(mode: ScreenOrientationMode): Promise<void>;

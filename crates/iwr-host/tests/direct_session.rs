@@ -156,6 +156,7 @@ impl EncryptedTestClient {
                 id: client_id.to_string(),
                 name: "Test-iPhone".to_string(),
                 platform: Platform::Ios,
+                host_fingerprint: None,
             },
             viewport,
             None,
@@ -8394,6 +8395,7 @@ async fn test_desktop_connect_defaults_to_physical_suppresses_snug_assertion_and
             id: "desktop-mac-0001".to_string(),
             name: "Test-Desktop".to_string(),
             platform: Platform::Macos,
+            host_fingerprint: None,
         },
         Some(ClientViewportInfo {
             width: 1440,
@@ -8519,6 +8521,7 @@ async fn test_desktop_connect_defaults_to_physical_suppresses_snug_assertion_and
                 id: format!("legacy-desktop-{idx:04}"),
                 name: "Legacy-Desktop".to_string(),
                 platform: plat,
+                host_fingerprint: None,
             },
             Some(ClientViewportInfo {
                 width: 1920,
@@ -8553,6 +8556,7 @@ async fn test_desktop_connect_defaults_to_physical_suppresses_snug_assertion_and
             id: "mobile-ios-0001".to_string(),
             name: "Test-iPad".to_string(),
             platform: Platform::Ios,
+            host_fingerprint: None,
         },
         Some(ClientViewportInfo {
             width: 1180,
@@ -8580,6 +8584,197 @@ async fn test_desktop_connect_defaults_to_physical_suppresses_snug_assertion_and
         "mobile session with preferVirtualDisplay=true must enable Snug power assertion"
     );
     let _ = mobile.ws.close(None).await;
+
+    runtime.shutdown();
+}
+
+async fn connect_and_hello_with_host_fp(
+    port: u16,
+    mode: SessionMode,
+    client_id: &str,
+    host_fingerprint: Option<String>,
+) -> EncryptedTestClient {
+    EncryptedTestClient::connect_and_hello_custom(
+        port,
+        mode,
+        HelloClientInfo {
+            id: client_id.to_string(),
+            name: "Desktop-Peer".to_string(),
+            platform: Platform::Macos,
+            host_fingerprint,
+        },
+        None,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn loop_guard_rejects_reciprocal_and_self_desktop_modes_allows_file_terminal_legacy_and_recovers() {
+    let dir = TempTestDir::new("loop-guard");
+    let runtime = HostRuntime::start(make_test_config(&dir)).expect("start host");
+    let port = runtime.bound_port();
+    let host_fp = runtime.fingerprint();
+    let pw = runtime.get_passwords().temp;
+    let peer_a_fp = "1111222233334444".to_string();
+
+    // 1. Mark host as actively viewing/controlling peer A in desktop mode.
+    runtime.set_outbound_targets([peer_a_fp.to_uppercase()]);
+    assert_eq!(runtime.outbound_targets(), vec![peer_a_fp.clone()]);
+
+    // 2. Peer A attempts inbound Control and View -> immediately rejected with ReciprocalControl (no retry).
+    for mode in [SessionMode::Control, SessionMode::View] {
+        let mut client =
+            connect_and_hello_with_host_fp(port, mode, "peer-a-ctl", Some(peer_a_fp.clone())).await;
+        let (ch, body) = client
+            .recv_decrypted(Duration::from_secs(3))
+            .await
+            .expect("expected immediate auth-result rejection");
+        assert_eq!(ch, CHAN_CONTROL);
+        let msg: DirectControlMsg = decode_json_slice(&body).expect("decode auth-result");
+        assert!(
+            matches!(
+                msg,
+                DirectControlMsg::AuthResult {
+                    ok: false,
+                    reason: Some(AuthFailReason::ReciprocalControl),
+                    retry: Some(false),
+                    ..
+                }
+            ),
+            "expected ReciprocalControl for mode {mode:?}, got {msg:?}"
+        );
+    }
+    assert!(runtime.list_sessions().is_empty());
+
+    // 3. Self-connection (peer sends this host's own fingerprint) rejected in Control & View with SelfConnection.
+    for mode in [SessionMode::Control, SessionMode::View] {
+        let mut client =
+            connect_and_hello_with_host_fp(port, mode, "self-ctl", Some(host_fp.clone())).await;
+        let (ch, body) = client
+            .recv_decrypted(Duration::from_secs(3))
+            .await
+            .expect("expected immediate self_connection rejection");
+        assert_eq!(ch, CHAN_CONTROL);
+        let msg: DirectControlMsg = decode_json_slice(&body).expect("decode auth-result");
+        assert!(
+            matches!(
+                msg,
+                DirectControlMsg::AuthResult {
+                    ok: false,
+                    reason: Some(AuthFailReason::SelfConnection),
+                    retry: Some(false),
+                    ..
+                }
+            ),
+            "expected SelfConnection for mode {mode:?}, got {msg:?}"
+        );
+    }
+    assert!(runtime.list_sessions().is_empty());
+
+    // 4. File and Terminal modes are ALWAYS allowed for both reciprocal peer A and self!
+    for (mode, fp) in [
+        (SessionMode::File, peer_a_fp.clone()),
+        (SessionMode::Terminal, peer_a_fp.clone()),
+        (SessionMode::File, host_fp.clone()),
+        (SessionMode::Terminal, host_fp.clone()),
+    ] {
+        let mut client = connect_and_hello_with_host_fp(port, mode, "non-video-ctl", Some(fp)).await;
+        let auth_res = client.auth_with_password(&pw).await;
+        assert!(
+            matches!(auth_res, DirectControlMsg::AuthResult { ok: true, .. }),
+            "expected {mode:?} to succeed, got {auth_res:?}"
+        );
+        let _ = client.ws.close(None).await;
+    }
+
+    // 5. Legacy / web / mobile client omitting hostFingerprint is allowed in Control even while outbound_targets is active.
+    {
+        let mut legacy = connect_and_hello_with_host_fp(port, SessionMode::Control, "legacy-web", None).await;
+        let auth_res = legacy.auth_with_password(&pw).await;
+        assert!(
+            matches!(auth_res, DirectControlMsg::AuthResult { ok: true, .. }),
+            "expected legacy client without hostFingerprint to connect, got {auth_res:?}"
+        );
+        let _ = legacy.ws.close(None).await;
+    }
+
+    // 6. Simultaneous race guard: peer A passes run_auth_phase entry while outbound_targets is empty,
+    //    then outbound_targets adds peer A before auth completes -> rejected atomically before upsert_session_record!
+    let mut events_rx = runtime.subscribe_events();
+    runtime.set_outbound_targets(Vec::<String>::new());
+    {
+        let mut racing = connect_and_hello_with_host_fp(
+            port,
+            SessionMode::Control,
+            "race-peer-a",
+            Some(peer_a_fp.clone()),
+        )
+        .await;
+        racing
+            .send_control(&DirectControlMsg::AuthApprove)
+            .await;
+
+        let req_sid = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(HostRuntimeEvent::IncomingApproval { session_id, .. }) =
+                    events_rx.recv().await
+                {
+                    return session_id;
+                }
+            }
+        })
+        .await
+        .expect("approval request event");
+
+        // While peer A is awaiting approval, local desktop establishes outbound viewer targeting peer A.
+        runtime.set_outbound_targets([peer_a_fp.clone()]);
+        runtime.respond_approval(&req_sid, true);
+
+        let (ch, body) = racing
+            .recv_decrypted(Duration::from_secs(3))
+            .await
+            .expect("expected race auth-result");
+        assert_eq!(ch, CHAN_CONTROL);
+        let msg: DirectControlMsg = decode_json_slice(&body).expect("decode race auth-result");
+        assert!(
+            matches!(
+                msg,
+                DirectControlMsg::AuthResult {
+                    ok: false,
+                    reason: Some(AuthFailReason::ReciprocalControl),
+                    retry: Some(false),
+                    ..
+                }
+            ),
+            "expected atomic race guard ReciprocalControl, got {msg:?}"
+        );
+        let _ = racing.ws.close(None).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !runtime.list_sessions().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(runtime.list_sessions().is_empty());
+
+    // 7. Cleanup recovery: clearing outbound_targets immediately re-allows inbound Control from peer A!
+    runtime.set_outbound_targets(Vec::<String>::new());
+    let pw_after = runtime.get_passwords().temp;
+    {
+        let mut recovered = connect_and_hello_with_host_fp(
+            port,
+            SessionMode::Control,
+            "peer-a-recovered",
+            Some(peer_a_fp),
+        )
+        .await;
+        let auth_res = recovered.auth_with_password(&pw_after).await;
+        assert!(
+            matches!(auth_res, DirectControlMsg::AuthResult { ok: true, .. }),
+            "expected peer A to connect once outbound target cleared, got {auth_res:?}"
+        );
+        let _ = recovered.ws.close(None).await;
+    }
 
     runtime.shutdown();
 }

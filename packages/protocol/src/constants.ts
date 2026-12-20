@@ -79,6 +79,8 @@ export const CloseReasons = {
   rejected: "rejected",
   timeout: "timeout",
   fingerprintMismatch: "fingerprint_mismatch",
+  reciprocalControl: "reciprocal_control",
+  selfConnection: "self_connection",
   protocolError: "protocol_error",
   unreachable: "unreachable",
   peerGone: "peer_gone",

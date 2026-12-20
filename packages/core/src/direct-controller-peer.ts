@@ -33,7 +33,9 @@ import {
   fingerprintOfPublicKey,
   fromBase64,
   hasWsScheme,
+  isDesktopScreenMode,
   isRelayWsCandidate,
+  normalizeFingerprint,
   normalizeFp16,
   normalizeHostAddr,
   normalizeWsEndpoint,
@@ -62,6 +64,7 @@ import {
   type FileSink,
   type FileSource,
   type FsListResult,
+  type HelloClientInfo,
   type HelloHostInfo,
   type HostAuthDialogActionResultPayload,
   type HostAuthDialogOp,
@@ -1755,12 +1758,19 @@ export class DirectControllerPeer
     }, Math.max(helloTimeoutMs, 5_000));
 
     const initialViewport = normalizeInitialViewport(this.opts.initialViewport);
+    const normalizedHostFp = normalizeFingerprint(this.opts.client.hostFingerprint);
+    const helloClient: HelloClientInfo = {
+      id: this.opts.client.id,
+      name: this.opts.client.name,
+      platform: this.opts.client.platform,
+      ...(normalizedHostFp ? { hostFingerprint: normalizedHostFp } : {}),
+    };
     const ctlHello: CtlHello = {
       t: "ctl-hello",
       proto: PROTOCOL_VERSION,
       ephemeralPk: toBase64(this.ctlEphPk),
       nonce: toBase64(this.ctlNonce),
-      client: this.opts.client,
+      client: helloClient,
       mode: this.opts.mode,
       ...(initialViewport ? { viewport: initialViewport } : {}),
       ...(typeof this.opts.preferVirtualDisplay === "boolean"
@@ -1885,6 +1895,22 @@ export class DirectControllerPeer
       return;
     }
 
+    // Layer 2 pre-password guard: block desktop-screen (`control`/`view`) self-connection
+    // and reciprocal-control loops before deriving keys or transmitting any auth proof.
+    if (isDesktopScreenMode(this.opts.mode)) {
+      const localHostFp = normalizeFingerprint(this.opts.client.hostFingerprint);
+      if (localHostFp && actualFp === localHostFp) {
+        this.emit("auth-failed", "self_connection");
+        this.close(CloseReasons.selfConnection);
+        return;
+      }
+      if (this.opts.isInboundDesktopController?.(actualFp)) {
+        this.emit("auth-failed", "reciprocal_control");
+        this.close(CloseReasons.reciprocalControl);
+        return;
+      }
+    }
+
     let keys: ReturnType<typeof deriveSessionKeys>;
     try {
       const shared = x25519SharedSecret(this.ctlEphSk, hostEphPk);
@@ -1912,6 +1938,7 @@ export class DirectControllerPeer
       name: hello.host.name,
       platform: hello.host.platform,
     };
+    this.emit("host-verified", this.verifiedHost);
 
     this.setState("authenticating");
 
@@ -2077,7 +2104,11 @@ export class DirectControllerPeer
               ? CloseReasons.rejected
               : reason === "timeout"
                 ? CloseReasons.timeout
-                : CloseReasons.authFailed;
+                : reason === "reciprocal_control"
+                  ? CloseReasons.reciprocalControl
+                  : reason === "self_connection"
+                    ? CloseReasons.selfConnection
+                    : CloseReasons.authFailed;
           this.close(closeReason);
           return;
         }

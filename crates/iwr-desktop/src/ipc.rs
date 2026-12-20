@@ -15,8 +15,8 @@ use iwr_host::{
 };
 use iwr_lan::{BeaconIdentity, LanDiscoveryHandle, LanDiscoveryOptions, LanDiscoveryService};
 use iwr_protocol::{
-    decode_base64, encode_base64, sanitize_file_name, truncate_utf8_bytes, ConnectLinkData,
-    HelloClientInfo, IdentityKeypair, Platform, PrivacyCurtainPolicy, SessionMode,
+    decode_base64, encode_base64, normalize_fingerprint, sanitize_file_name, truncate_utf8_bytes,
+    ConnectLinkData, HelloClientInfo, IdentityKeypair, Platform, PrivacyCurtainPolicy, SessionMode,
     VirtualDisplayPreset, CLIPBOARD_IMAGE_MAX_BYTES,
 };
 use serde::{Deserialize, Serialize};
@@ -409,6 +409,12 @@ struct ActiveDownloadFile {
     file: File,
 }
 
+#[derive(Debug, Clone)]
+struct OutboundViewerRecord {
+    target_fingerprint: String,
+    mode: SessionMode,
+}
+
 pub struct IpcRouter {
     store: DesktopStore,
     local_auth: Arc<LocalAuthManager>,
@@ -425,6 +431,7 @@ pub struct IpcRouter {
     manage_os_autostart: bool,
     pending_approvals: Mutex<HashMap<String, IncomingRequestDto>>,
     pending_viewers: Mutex<HashMap<String, ViewerParams>>,
+    active_outbound_viewers: Mutex<HashMap<String, OutboundViewerRecord>>,
     initial_deep_link: Mutex<Option<ConnectLinkData>>,
     active_downloads: Mutex<HashMap<(String, String), ActiveDownloadFile>>,
     download_finalize_lock: Mutex<()>,
@@ -532,6 +539,7 @@ impl IpcRouter {
             manage_os_autostart: config.manage_os_autostart,
             pending_approvals: Mutex::new(HashMap::new()),
             pending_viewers: Mutex::new(HashMap::new()),
+            active_outbound_viewers: Mutex::new(HashMap::new()),
             initial_deep_link: Mutex::new(config.initial_deep_link),
             active_downloads: Mutex::new(HashMap::new()),
             download_finalize_lock: Mutex::new(()),
@@ -769,6 +777,7 @@ impl IpcRouter {
                         id: client_id,
                         name: client_name,
                         platform: client_platform,
+                        host_fingerprint: None,
                     },
                     remote_addr: Some(remote_addr),
                     mode,
@@ -1260,7 +1269,11 @@ impl IpcRouter {
                             if let Some(old) = prev_host {
                                 old.shutdown();
                             }
-                            self.privacy_curtain_active.store(false, Ordering::Release);
+                            self.active_outbound_viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.privacy_curtain_active.store(false, Ordering::Release);
                             self.last_connected_sessions.store(0, Ordering::Release);
 
                             let perm_pw = self.store.permanent_password();
@@ -1359,6 +1372,7 @@ impl IpcRouter {
                                     let pw_snapshot =
                                         restored_host.as_ref().map(|h| h.get_passwords());
                                     if let Some(ref h) = restored_host {
+                                        self.sync_outbound_targets_to_host(h);
                                         self.spawn_host_listener(h.subscribe_events(), next_gen);
                                     }
                                     {
@@ -1398,6 +1412,7 @@ impl IpcRouter {
                             } else {
                                 let pw_snapshot = new_host.as_ref().map(|h| h.get_passwords());
                                 if let Some(ref h) = new_host {
+                                    self.sync_outbound_targets_to_host(h);
                                     self.spawn_host_listener(h.subscribe_events(), next_gen);
                                 }
                                 {
@@ -2309,7 +2324,47 @@ impl IpcRouter {
                     .remove(session_id);
                 serde_json::to_value(taken).map_err(|e| e.to_string())
             }
+            "viewer.reportTarget" => {
+                let fp_opt = match params.get("fingerprint") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(
+                        normalize_fingerprint(s)
+                            .ok_or_else(|| "invalid fingerprint".to_string())?,
+                    ),
+                    Some(_) => return Err("invalid fingerprint".to_string()),
+                };
+                if let Some(target_fingerprint) = fp_opt {
+                    let mode: SessionMode = match params.get("mode") {
+                        Some(m) => serde_json::from_value(m.clone())
+                            .map_err(|e| format!("invalid mode: {e}"))?,
+                        None => SessionMode::Control,
+                    };
+                    let mut guard = self
+                        .active_outbound_viewers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if mode.is_desktop_screen() {
+                        guard.insert(
+                            webview_id.to_string(),
+                            OutboundViewerRecord {
+                                target_fingerprint,
+                                mode,
+                            },
+                        );
+                    } else {
+                        guard.remove(webview_id);
+                    }
+                } else {
+                    self.active_outbound_viewers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(webview_id);
+                }
+                self.sync_outbound_targets();
+                Ok(json!({ "ok": true }))
+            }
             "viewer.close" => {
+                self.clear_outbound_viewer_for_webview(webview_id);
                 self.emit_ui_cmd(DesktopUiCmd::CloseWindow {
                     webview_id: webview_id.to_string(),
                 });
@@ -2338,6 +2393,7 @@ impl IpcRouter {
                 Ok(json!({ "ok": true }))
             }
             "window.close" => {
+                self.clear_outbound_viewer_for_webview(webview_id);
                 self.emit_ui_cmd(DesktopUiCmd::CloseWindow {
                     webview_id: webview_id.to_string(),
                 });
@@ -2628,6 +2684,39 @@ impl IpcRouter {
         self.lan.set_background_scan_paused(count > 0);
     }
 
+    fn sync_outbound_targets_to_host(&self, host: &HostRuntime) {
+        let targets: Vec<String> = {
+            let guard = self
+                .active_outbound_viewers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .filter(|r| r.mode.is_desktop_screen())
+                .map(|r| r.target_fingerprint.clone())
+                .collect()
+        };
+        host.set_outbound_targets(targets);
+    }
+
+    fn sync_outbound_targets(&self) {
+        if let Some(host) = self.current_host() {
+            self.sync_outbound_targets_to_host(&host);
+        }
+    }
+
+    pub fn clear_outbound_viewer_for_webview(&self, webview_id: &str) {
+        let removed = self
+            .active_outbound_viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(webview_id)
+            .is_some();
+        if removed {
+            self.sync_outbound_targets();
+        }
+    }
+
     pub fn abort_downloads_for_webview(&self, webview_id: &str) {
         let aborted: Vec<ActiveDownloadFile> = {
             let mut guard = self
@@ -2742,6 +2831,10 @@ impl IpcRouter {
         self.store.client_id()
     }
 
+    pub fn fingerprint(&self) -> String {
+        self.fingerprint.clone()
+    }
+
     pub fn device_name(&self) -> String {
         self.store.get_settings().device_name
     }
@@ -2783,6 +2876,10 @@ impl IpcRouter {
         if let Some(host) = active_host {
             host.shutdown();
         }
+        self.active_outbound_viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.privacy_curtain_active.store(false, Ordering::Release);
         self.last_connected_sessions.store(0, Ordering::Release);
 
@@ -4330,6 +4427,7 @@ mod tests {
                 id: "ctrl-1".to_string(),
                 name: "Controller".to_string(),
                 platform: Platform::Windows,
+                host_fingerprint: None,
             },
             remote_addr: "127.0.0.1:50000".to_string(),
             mode: SessionMode::Control,
@@ -5791,6 +5889,131 @@ mod tests {
             .to_string();
         let parsed_after = iwr_protocol::parse_connect_link(&share_after_clear).unwrap();
         assert!(parsed_after.relay.is_none());
+
+        router.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn viewer_report_target_syncs_and_clears_host_outbound_targets() {
+        let dir = temp_ipc_dir("outbound-targets");
+        let router = IpcRouter::start(
+            IpcRouterConfig {
+                data_dir: dir.clone(),
+                port_override: Some(0),
+                lan_bind_port: 0,
+                download_dir: dir.join("downloads"),
+                initial_deep_link: None,
+                auto_accept: false,
+                fake_vdd: true,
+                fake_windows: true,
+                fake_capture: true,
+                fake_input_log: None,
+                fake_clipboard: true,
+                manage_os_autostart: false,
+            },
+            None,
+            None,
+        )
+        .expect("start router");
+
+        let host = router.current_host().expect("host running");
+        assert_eq!(router.fingerprint(), router.listen_status().fingerprint);
+        assert!(host.outbound_targets().is_empty());
+
+        let call_as = |wv: &str, id: u64, method: &str, params: Value| -> IpcResponse {
+            let payload = json!({ "id": id, "method": method, "params": params }).to_string();
+            router.handle_rpc_json(wv, &payload)
+        };
+
+        // 1. Desktop control viewer reports target -> synced lowercase to HostRuntime::outbound_targets
+        assert!(
+            call_as(
+                "viewer-1",
+                1,
+                "viewer.reportTarget",
+                json!({ "fingerprint": "AABBCCDD11223344", "mode": "control" }),
+            )
+            .ok
+        );
+        assert_eq!(host.outbound_targets(), vec!["aabbccdd11223344".to_string()]);
+
+        // 2. View mode also registers target; File & Terminal must NOT register targets
+        assert!(
+            call_as(
+                "viewer-2",
+                2,
+                "viewer.reportTarget",
+                json!({ "fingerprint": "5566778899aabbcc", "mode": "view" }),
+            )
+            .ok
+        );
+        assert!(
+            call_as(
+                "viewer-3",
+                3,
+                "viewer.reportTarget",
+                json!({ "fingerprint": "deadbeef01020304", "mode": "file" }),
+            )
+            .ok
+        );
+        assert!(
+            call_as(
+                "viewer-4",
+                4,
+                "viewer.reportTarget",
+                json!({ "fingerprint": "01020304deadbeef", "mode": "terminal" }),
+            )
+            .ok
+        );
+        assert_eq!(
+            host.outbound_targets(),
+            vec![
+                "5566778899aabbcc".to_string(),
+                "aabbccdd11223344".to_string(),
+            ]
+        );
+
+        // 3. Clearing via viewer.reportTarget(null) removes viewer-1 immediately
+        assert!(
+            call_as(
+                "viewer-1",
+                5,
+                "viewer.reportTarget",
+                json!({ "fingerprint": null }),
+            )
+            .ok
+        );
+        assert_eq!(host.outbound_targets(), vec!["5566778899aabbcc".to_string()]);
+
+        // 4. Unconditional window close cleanup (window.close / clear_outbound_viewer_for_webview) leaves zero stale locks
+        assert!(call_as("viewer-2", 6, "window.close", json!({})).ok);
+        assert!(host.outbound_targets().is_empty());
+
+        // 5. Simulate crashed viewer window torn down via WindowManager::close_by_window_id -> clear_outbound_viewer_for_webview
+        assert!(
+            call_as(
+                "viewer-crash",
+                7,
+                "viewer.reportTarget",
+                json!({ "fingerprint": "cafebabe12345678", "mode": "control" }),
+            )
+            .ok
+        );
+        assert_eq!(host.outbound_targets(), vec!["cafebabe12345678".to_string()]);
+        router.clear_outbound_viewer_for_webview("viewer-crash");
+        assert!(host.outbound_targets().is_empty());
+
+        // 6. Invalid fingerprint rejected cleanly
+        assert!(
+            !call_as(
+                "viewer-bad",
+                8,
+                "viewer.reportTarget",
+                json!({ "fingerprint": "not-valid-fp", "mode": "control" }),
+            )
+            .ok
+        );
 
         router.shutdown();
         let _ = fs::remove_dir_all(&dir);

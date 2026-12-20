@@ -42,7 +42,10 @@ import {
   encodeTiledVideoPayload,
   encodeVideoFrame,
   fromHex,
+  isDesktopScreenMode,
   isWindowWorkbenchAction,
+  normalizeFingerprint,
+  parseClientInfo,
   parseControlMsg,
   parseCtlHello,
   parseFileMsg,
@@ -1543,5 +1546,88 @@ describe("parseInputEvent, parseCtlHello, parseHostHello, parseControlMsg", () =
     expect(sanitizeRelativeUploadPath("/abs/path.txt")).toBeNull();
     expect(sanitizeRelativeUploadPath("C:\\Windows\\win.ini")).toBeNull();
     expect(sanitizeRelativeUploadPath("trailing/")).toBeNull();
+  });
+
+  it("validates optional hostFingerprint in parseClientInfo/parseCtlHello and loop-guard FAIL_REASONS", () => {
+    expect(isDesktopScreenMode("control")).toBe(true);
+    expect(isDesktopScreenMode("view")).toBe(true);
+    expect(isDesktopScreenMode("file")).toBe(false);
+    expect(isDesktopScreenMode("terminal")).toBe(false);
+
+    expect(normalizeFingerprint("  AABBCCDD11223344 ")).toBe("aabbccdd11223344");
+    expect(normalizeFingerprint("invalid-fp")).toBeUndefined();
+
+    // Valid uppercase hostFingerprint normalized to lowercase 16-hex
+    expect(
+      parseClientInfo({
+        id: "0123456789abcdef",
+        name: "Desktop",
+        platform: "macos",
+        hostFingerprint: " AABBCCDD11223344 ",
+      }),
+    ).toEqual({
+      id: "0123456789abcdef",
+      name: "Desktop",
+      platform: "macos",
+      hostFingerprint: "aabbccdd11223344",
+    });
+
+    // Absent, null, or invalid hostFingerprint omitted by whitelist
+    for (const raw of [undefined, null, "", "short", "zzzzzzzzzzzzzzzz"]) {
+      const parsed = parseClientInfo({
+        id: "0123456789abcdef",
+        name: "Client",
+        platform: "web",
+        hostFingerprint: raw,
+      });
+      expect(parsed).toEqual({
+        id: "0123456789abcdef",
+        name: "Client",
+        platform: "web",
+      });
+    }
+
+    const ctlHello = parseCtlHello({
+      t: "ctl-hello",
+      proto: PROTOCOL_VERSION,
+      ephemeralPk: "AAAA",
+      nonce: "BBBB",
+      client: {
+        id: "0123456789abcdef",
+        name: "Desktop",
+        platform: "windows",
+        hostFingerprint: "1122334455667788",
+      },
+      mode: "control",
+    });
+    expect(ctlHello?.client.hostFingerprint).toBe("1122334455667788");
+
+    expect(
+      parseControlMsg({
+        t: "auth-result",
+        ok: false,
+        reason: "reciprocal_control",
+        retry: false,
+      }),
+    ).toEqual({
+      t: "auth-result",
+      ok: false,
+      reason: "reciprocal_control",
+      retry: false,
+    });
+
+    expect(
+      parseControlMsg({
+        t: "auth-result",
+        ok: false,
+        reason: "self_connection",
+        retry: false,
+      }),
+    ).toEqual({
+      t: "auth-result",
+      ok: false,
+      reason: "self_connection",
+      retry: false,
+    });
   });
 });

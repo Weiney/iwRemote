@@ -1710,4 +1710,108 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
       }
     }
   });
+
+  test("Spec 5: Desktop 3-layer reciprocal-control & self-connection guard blocks desktop modes while allowing File mode", async ({
+    browser,
+  }) => {
+    harness = await startLiveHarness({ keepTempPassword: true });
+    const { host, uiOrigin } = harness;
+
+    // 1. Reciprocal control: live host is currently controlling this desktop in `control` mode
+    const reciprocalCtx = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      colorScheme: "light",
+    });
+    try {
+      await installDesktopBridge(reciprocalCtx, {
+        port: host.port,
+        fingerprint: host.fingerprint,
+        tempPassword: host.tempPassword,
+        seedDevices: true,
+        hostSessions: [
+          {
+            sessionId: "in-reciprocal-1",
+            controller: {
+              id: "peer-ctl-0001",
+              name: "LivingRoom-PC",
+              platform: "windows",
+              hostFingerprint: host.fingerprint,
+            },
+            remoteAddr: "192.0.2.50:55000",
+            mode: "control",
+            startedAt: Date.now() - 10_000,
+            state: "connected",
+          },
+        ],
+      });
+
+      const page = await reciprocalCtx.newPage();
+      await page.goto(`${uiOrigin}/#/`);
+      await expect(page.locator(".iwr-lan")).toContainText("正在控制本机");
+
+      // Layer 1: LAN row desktop connect button is disabled, while File Transfer icon button remains enabled
+      const lanItem = page.locator(".iwr-lan .iwr-list__item").first();
+      await expect(lanItem.locator("button.iwr-list__main")).toBeDisabled();
+      await expect(lanItem.getByRole("button", { name: "文件传输" })).toBeEnabled();
+
+      // Layer 2: Bare-IP viewer launch (no pre-known fingerprint) aborts pre-password with reciprocal_control message
+      await page.goto(`${uiOrigin}/#/`);
+      await page.evaluate(
+        async ({ port, pwd }) => {
+          const bridge = (
+            window as unknown as {
+              __IWR_NATIVE__?: { invoke(method: string, params?: unknown): Promise<unknown> };
+            }
+          ).__IWR_NATIVE__;
+          await bridge?.invoke("viewer.open", {
+            sessionId: "e2e-reciprocal-bare-ip",
+            addr: `127.0.0.1:${port}`,
+            mode: "control",
+            password: pwd,
+          });
+        },
+        { port: host.port, pwd: host.tempPassword },
+      );
+      await expect(page.locator(".iwr-v-alert--error")).toContainText("正在远程控制本机");
+    } finally {
+      await reciprocalCtx.close();
+    }
+
+    // 2. Self-connection: simulated desktop localHostFingerprint matches target live host.fingerprint
+    const selfCtx = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      colorScheme: "light",
+    });
+    try {
+      await installDesktopBridge(selfCtx, {
+        port: host.port,
+        fingerprint: host.fingerprint,
+        localHostFingerprint: host.fingerprint,
+        tempPassword: host.tempPassword,
+        seedDevices: false,
+        emptyLanAndBook: true,
+      });
+
+      const page = await selfCtx.newPage();
+      await page.goto(`${uiOrigin}/#/`);
+      await expect(page.locator(".iwr-connect")).toBeVisible();
+
+      // Bare-IP desktop control to self aborts pre-password with self_connection & hides retry button
+      await page.getByLabel("目标地址").fill(`127.0.0.1:${host.port}`);
+      await page.getByLabel("连接密码").fill(host.tempPassword);
+      await page.locator('.iwr-connect__form button[type="submit"]').click();
+      await expect(page.locator(".iwr-v-alert--error")).toContainText("不能远程控制本机桌面");
+      await expect(page.getByRole("button", { name: "重新连接" })).toHaveCount(0);
+
+      // File mode to self still connects cleanly to the live Rust host!
+      await page.goto(`${uiOrigin}/#/`);
+      await page.getByLabel("目标地址").fill(`127.0.0.1:${host.port}`);
+      await page.getByLabel("连接密码").fill(host.tempPassword);
+      await page.locator(".iwr-connect__mode-seg").getByRole("button", { name: "文件传输" }).click();
+      await page.locator('.iwr-connect__form button[type="submit"]').click();
+      await expect(page.getByTestId("viewer-file-drawer")).toBeVisible({ timeout: 15_000 });
+    } finally {
+      await selfCtx.close();
+    }
+  });
 });

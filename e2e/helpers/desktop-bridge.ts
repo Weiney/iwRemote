@@ -3,6 +3,8 @@ import type { BrowserContext } from "@playwright/test";
 export interface DesktopBridgeSeed {
   port: number;
   fingerprint: string;
+  /** Distinct local host Ed25519 fingerprint for the simulated desktop controller (defaults to a synthetic 16-hex value != `fingerprint`). */
+  localHostFingerprint?: string;
   tempPassword: string;
   theme?: "dark" | "light";
   seedDevices?: boolean;
@@ -16,6 +18,14 @@ export interface DesktopBridgeSeed {
   wingetAvailable?: boolean;
   vddGuideSeen?: boolean;
   vddBannerDismissed?: boolean;
+  hostSessions?: Array<{
+    sessionId: string;
+    controller: { id: string; name: string; platform: string; hostFingerprint?: string };
+    remoteAddr?: string;
+    mode: "control" | "view" | "file" | "terminal";
+    startedAt: number;
+    state?: string;
+  }>;
 }
 
 export async function installDesktopBridge(
@@ -238,10 +248,17 @@ export async function installDesktopBridge(
       },
     };
 
+    const localHostFingerprint =
+      cfg.localHostFingerprint?.trim().toLowerCase() ||
+      (cfg.fingerprint.trim().toLowerCase() === "0f1e2d3c4b5a6978"
+        ? "1e2d3c4b5a69780f"
+        : "0f1e2d3c4b5a6978");
+    let mockHostSessions = readStore("hostSessions", cfg.hostSessions ?? []);
+
     const getListenStatus = () => ({
       listening: true,
       port: settings.listenPort ?? cfg.port,
-      fingerprint: cfg.fingerprint,
+      fingerprint: localHostFingerprint,
       addrs: hostAddrs,
     });
 
@@ -329,10 +346,20 @@ export async function installDesktopBridge(
       return vdState;
     };
 
+    (window as unknown as Record<string, unknown>).__IWR_E2E_SET_HOST_SESSIONS__ = (
+      sessions: NonNullable<DesktopBridgeSeed["hostSessions"]>,
+    ) => {
+      mockHostSessions = sessions;
+      writeStore("hostSessions", mockHostSessions);
+      emit("host:sessions", mockHostSessions);
+      return mockHostSessions;
+    };
+
     (window as unknown as Record<string, unknown>).__IWR_NATIVE_BOOT__ = {
       platform,
       appVersion: "3.0.0",
       clientId: "e2e0123456789abc",
+      hostFingerprint: localHostFingerprint,
       deviceName: settings.deviceName,
       startMinimized: cfg.startMinimized ?? false,
     };
@@ -366,6 +393,7 @@ export async function installDesktopBridge(
           case "window.openMain":
           case "window.setBarExpanded":
           case "window.drag":
+          case "viewer.reportTarget":
           case "viewer.setFullscreen":
           case "host.openOsPermissionSettings":
             return { ok: true };
@@ -390,6 +418,9 @@ export async function installDesktopBridge(
             return { ok: true };
           }
           case "host.sessions": {
+            if (mockHostSessions.length > 0) {
+              return mockHostSessions;
+            }
             if (window.location.hash.startsWith("#/control-bar")) {
               return [
                 {
@@ -409,6 +440,8 @@ export async function installDesktopBridge(
           }
           case "host.disconnect":
           case "host.disconnectAll":
+            mockHostSessions = [];
+            writeStore("hostSessions", mockHostSessions);
             emit("host:sessions", []);
             return { ok: true };
           case "host.getIncoming":

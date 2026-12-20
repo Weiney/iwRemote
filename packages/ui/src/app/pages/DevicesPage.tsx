@@ -20,7 +20,8 @@ import { useT } from "../../shared/i18n";
 import { ModalPresence, SegmentedControl, type SegmentOption, usePresence } from "../../shared/primitives";
 import { Dialog, Field, IconButton, PlatformIcon } from "../components";
 import { isValidFingerprint, shortFingerprint } from "../format";
-import { SettingsContext, useAddressBook, useLanPeers, useRecents } from "../hooks";
+import { SettingsContext, useAddressBook, useLanPeers, useLoopGuard, useRecents } from "../hooks";
+import { loopGuardErrorKey, type LoopGuardBlockReason } from "../loopGuard";
 import { resolveSavedConnectionPassword } from "../savedPasswordAuth";
 import { MobileDeviceLiveBadge, MobileDeviceResumeButton } from "../MobileDeviceLiveBadge";
 import { useMobileSessions } from "../mobileSessionTypes";
@@ -75,6 +76,19 @@ export function DevicesPage() {
   const { peers: lanPeers, probing, probe } = useLanPeers();
   const [recents, reloadRecents] = useRecents();
   const [book, reloadBook] = useAddressBook();
+  const { getPeerGuardStatus } = useLoopGuard();
+
+  const renderPeerGuardBadge = (guard: LoopGuardBlockReason | null) => {
+    if (!guard) return null;
+    return (
+      <span
+        className={guard === "reciprocal_control" ? "iwr-tag iwr-tag--warn" : "iwr-tag"}
+        data-testid="peer-guard-badge"
+      >
+        {t(guard === "reciprocal_control" ? "app.devices.controllingThisDevice" : "app.devices.thisDevice")}
+      </span>
+    );
+  };
   const [editing, setEditing] = useState<AddressDialogState | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<DeviceFilter>("all");
@@ -388,6 +402,8 @@ export function DevicesPage() {
                     : [];
                 const primaryLive = liveList[0];
                 const peerMac = normalizeMacAddr(p.mac);
+                const peerGuard = getPeerGuardStatus(p.fingerprint);
+                const peerGuardTitle = peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined;
                 return (
                   <li key={p.fingerprint} className="iwr-list__item">
                     <div className="iwr-list__main iwr-list__main--static">
@@ -397,6 +413,7 @@ export function DevicesPage() {
                       <div className="iwr-list__meta">
                         <div className="iwr-list__name-row">
                           <span className="iwr-list__name">{displayName}</span>
+                          {renderPeerGuardBadge(peerGuard)}
                           <MobileDeviceLiveBadge sessions={liveList} />
                         </div>
                         <div className="iwr-list__sub-row">
@@ -463,8 +480,9 @@ export function DevicesPage() {
                       </IconButton>
                       <IconButton
                         label={t("app.devices.connectVirtual")}
+                        title={peerGuardTitle}
                         className={isMobile ? "iwr-icon-btn--compact" : "iwr-icon-btn--compact iwr-icon-btn--snug"}
-                        disabled={busy}
+                        disabled={busy || Boolean(peerGuard)}
                         onClick={() => void connectLan(p, true)}
                       >
                         <MonitorSmartphone size={isMobile ? 17 : 13} />
@@ -480,7 +498,8 @@ export function DevicesPage() {
                         <button
                           type="button"
                           className={isMobile ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill" : "iwr-btn iwr-btn--small iwr-btn--compact"}
-                          disabled={busy}
+                          disabled={busy || Boolean(peerGuard)}
+                          title={peerGuardTitle}
                           onClick={() => void connectLan(p)}
                         >
                           {t("common.connect")}
@@ -540,6 +559,8 @@ export function DevicesPage() {
                     : [];
                 const primaryLive = liveList[0];
                 const validMac = normalizeMacAddr(e.mac);
+                const peerGuard = getPeerGuardStatus(e.fingerprint);
+                const peerGuardTitle = peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined;
                 const isOnlineOnLan = isBookEntryOnlineOnLan(e, lanPeers);
                 const showWakeBtn = canWake && Boolean(validMac) && !isOnlineOnLan && !primaryLive;
                 const wakeBtn = showWakeBtn ? (
@@ -557,7 +578,8 @@ export function DevicesPage() {
                   <button
                     type="button"
                     className={isMobile ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill" : "iwr-btn iwr-btn--small iwr-btn--compact"}
-                    disabled={busy}
+                    disabled={busy || Boolean(peerGuard)}
+                    title={peerGuardTitle}
                     onClick={() =>
                       void connectTarget({
                         addr: e.addr,
@@ -581,6 +603,7 @@ export function DevicesPage() {
                       <div className="iwr-list__meta">
                         <div className="iwr-list__name-row">
                           <span className="iwr-list__name">{e.alias}</span>
+                          {renderPeerGuardBadge(peerGuard)}
                           <MobileDeviceLiveBadge sessions={liveList} />
                         </div>
                         <div className="iwr-list__sub-row">
@@ -644,8 +667,9 @@ export function DevicesPage() {
                       </IconButton>
                       <IconButton
                         label={t("app.devices.connectVirtual")}
+                        title={peerGuardTitle}
                         className={isMobile ? "iwr-icon-btn--compact" : "iwr-icon-btn--compact iwr-icon-btn--snug"}
-                        disabled={busy}
+                        disabled={busy || Boolean(peerGuard)}
                         onClick={() =>
                           void connectTarget(
                             {
@@ -752,11 +776,14 @@ export function DevicesPage() {
                     : [];
                 const primaryLive = liveList[0];
                 const recentMac = normalizeMacAddr(r.mac) ?? normalizeMacAddr(savedEntry?.mac);
+                const peerGuard = getPeerGuardStatus(r.fingerprint);
+                const peerGuardTitle = peerGuard ? t(loopGuardErrorKey(peerGuard)) : undefined;
                 const connectBtn = (
                   <button
                     type="button"
                     className={isMobile ? "iwr-btn iwr-btn--small iwr-btn--compact iwr-m-connect-pill" : "iwr-btn iwr-btn--small iwr-btn--compact"}
-                    disabled={busy}
+                    disabled={busy || Boolean(peerGuard)}
+                    title={peerGuardTitle}
                     onClick={() =>
                       void connectTarget({
                         addr: r.addr,
@@ -780,6 +807,7 @@ export function DevicesPage() {
                       <div className="iwr-list__meta">
                         <div className="iwr-list__name-row">
                           <span className="iwr-list__name">{displayName}</span>
+                          {renderPeerGuardBadge(peerGuard)}
                           <MobileDeviceLiveBadge sessions={liveList} />
                         </div>
                         <div className="iwr-list__sub-row">
@@ -872,8 +900,9 @@ export function DevicesPage() {
                       </IconButton>
                       <IconButton
                         label={t("app.devices.connectVirtual")}
+                        title={peerGuardTitle}
                         className={isMobile ? "iwr-icon-btn--compact" : "iwr-icon-btn--compact iwr-icon-btn--snug"}
-                        disabled={busy}
+                        disabled={busy || Boolean(peerGuard)}
                         onClick={() =>
                           void connectTarget(
                             {

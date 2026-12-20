@@ -56,6 +56,8 @@ export function connectErrorKey(e: unknown): string {
   switch (code) {
     case "unreachable":
     case "fingerprint_mismatch":
+    case "reciprocal_control":
+    case "self_connection":
     case "timeout":
       return `app.err.${code}`;
     case "invalid_addr":

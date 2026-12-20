@@ -40,7 +40,9 @@ export type AuthFailReason =
   | "rejected"
   | "timeout"
   | "disabled"
-  | "busy";
+  | "busy"
+  | "reciprocal_control"
+  | "self_connection";
 
 export interface Permissions {
   control: boolean;
@@ -161,6 +163,8 @@ export interface DirectControllerPeerOptions {
   preferVirtualDisplay?: boolean;
   /** Optional override for advertising `h264Codec` in `stream-caps` (defaults to WebCodecs runtime detection). */
   enableH264Codec?: boolean;
+  /** Optional local guard returning true if the verified remote host fingerprint currently holds an active inbound desktop-screen (`control`/`view`) session on this device. */
+  isInboundDesktopController?: (remoteFingerprint: string) => boolean;
   /** Defaults to `globalThis.WebSocket`. */
   WebSocketImpl?: { new (url: string): WebSocket };
   /** Per-candidate connect/hello timeout in ms (default 4000). */
@@ -193,6 +197,7 @@ export interface DownloadTransferOptions {
 
 export interface ControllerPeerEvents {
   state: (state: PeerState) => void;
+  "host-verified": (host: HelloHostInfo) => void;
   "auth-required": (info: AuthRequiredInfo) => void;
   "auth-failed": (reason: AuthFailReason) => void;
   "resume-token": (token: string, hostFingerprint: string) => void;

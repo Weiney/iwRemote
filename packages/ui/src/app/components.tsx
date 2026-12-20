@@ -42,13 +42,13 @@ export function Field(props: { label: string; error?: string | null; children: (
   );
 }
 
-export function IconButton(props: { label: string; onClick: () => void; children: ReactNode; className?: string; disabled?: boolean }) {
+export function IconButton(props: { label: string; title?: string; onClick: () => void; children: ReactNode; className?: string; disabled?: boolean }) {
   return (
     <button
       type="button"
       className={props.className ? `iwr-icon-btn ${props.className}` : "iwr-icon-btn"}
       aria-label={props.label}
-      title={props.label}
+      title={props.title ?? props.label}
       disabled={props.disabled}
       onClick={props.onClick}
     >

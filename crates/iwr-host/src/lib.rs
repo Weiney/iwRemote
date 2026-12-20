@@ -308,6 +308,18 @@ impl HostRuntime {
         self.inner.list_sessions()
     }
 
+    pub fn set_outbound_targets<I, S>(&self, targets: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.inner.set_outbound_targets(targets);
+    }
+
+    pub fn outbound_targets(&self) -> Vec<String> {
+        self.inner.outbound_targets()
+    }
+
     pub fn disconnect_session(&self, session_id: &str) {
         self.inner.disconnect_session(session_id);
     }

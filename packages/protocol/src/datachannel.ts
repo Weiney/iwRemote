@@ -151,6 +151,8 @@ export interface HelloClientInfo {
   id: string;
   name: string;
   platform: Platform;
+  /** Optional permanent 16-hex Ed25519 fingerprint of the controller's own local desktop host. */
+  hostFingerprint?: string;
 }
 
 export interface ClientViewportInfo {

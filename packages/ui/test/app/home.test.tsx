@@ -135,10 +135,10 @@ describe("home (Serverless Direct P2P)", () => {
     // Default requireAuthForSavedPassword=true: does NOT leak plaintext into input value; shows protected indicator and authenticates on Connect
     cleanupApp();
     await a.setSavedPassword("10.0.0.12:21120", "kept99");
-    await a.setSavedPassword("a1b2c3d4e5f60718", "kept99");
+    await a.setSavedPassword("b2c3d4e5f6071829", "kept99");
     await a.addRecent({
       addr: "10.0.0.12:21120",
-      fingerprint: "a1b2c3d4e5f60718",
+      fingerprint: "b2c3d4e5f6071829",
       name: "Host12",
       platform: "windows",
       lastConnected: 100,
@@ -182,7 +182,7 @@ describe("home (Serverless Direct P2P)", () => {
     await user.click(screen.getByRole("button", { name: "连接" }));
     await waitFor(async () => {
       expect(await a.getSavedPassword("10.0.0.12:21120")).toBeNull();
-      expect(await a.getSavedPassword("a1b2c3d4e5f60718")).toBeNull();
+      expect(await a.getSavedPassword("b2c3d4e5f6071829")).toBeNull();
     });
 
     // Switching to an unsaved address clears the prefilled password
