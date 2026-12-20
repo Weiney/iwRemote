@@ -221,7 +221,9 @@ describe("patchAppDelegateSwift", () => {
     expect(out).toContain("override open var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {\n        return .fade\n    }");
     expect(out).toContain("override open var prefersHomeIndicatorAutoHidden: Bool {\n        return IwrOrientationManager.shared.statusBarHidden\n    }");
     expect(out).toContain("wv.scrollView.delegate = self");
+    expect(out).toContain("wv.scrollView.pinchGestureRecognizer?.isEnabled = false");
     expect(out).toContain("public func scrollViewDidScroll(_ scrollView: UIScrollView)");
+    expect(out).toContain("public func viewForZooming(in scrollView: UIScrollView) -> UIView?");
     expect(out).toContain("wv.scrollView.contentInsetAdjustmentBehavior = .never");
     expect(out).toContain("wv.scrollView.setContentOffset(.zero, animated: false)");
     expect(out).toContain("override open func viewDidLayoutSubviews()");

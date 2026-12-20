@@ -762,17 +762,120 @@ describe("two-finger swipe, right-click & zoom parity across touch modes", () =>
     expect(zooms.at(-1)).toEqual({ scale: 1, tx: 0, ty: 0 });
     ctl.end([p(0, 398, 500), p(1, 602, 500)]);
 
-    // Also verify setZoom(< 1.02) deadband directly
+    // Also verify setZoom(< 1.05) deadband directly (1.03..1.04x snaps cleanly back to 1.0x)
     ctl.setZoom({ scale: 1.015, tx: -12, ty: -8 });
     expect(ctl.zoom).toEqual({ scale: 1, tx: 0, ty: 0 });
+    ctl.setZoom({ scale: 1.04, tx: -18, ty: -10 });
+    expect(ctl.zoom).toEqual({ scale: 1, tx: 0, ty: 0 });
 
-    // 3. Subsequent 2-finger swipe emits wh scroll instead of getting trapped in pan
+    // 3. Gradual multi-frame opposing pinch on phone-sized spacing (d0 = 60px) zooms smoothly after hysteresis confirmation
+    ctl.start([p(4, 470, 500), p(5, 530, 500)]); // d0 = 60
+    ctl.move([p(4, 452, 500), p(5, 548, 500)]); // d = 96 (+36px, confirm frame 1)
+    ctl.move([p(4, 440, 500), p(5, 560, 500)]); // d = 120 (+60px / frame 2 -> confirmed pinch, scale = 2)
+    expect(ctl.zoom.scale).toBe(2);
+    ctl.end([p(4, 440, 500), p(5, 560, 500)]);
+    ctl.resetZoom();
+
+    // 4. Subsequent 2-finger swipe emits wh scroll instead of getting trapped in pan
     sent.length = 0;
     ctl.start([p(2, 400, 500), p(3, 600, 500)]);
     ctl.move([p(2, 400, 450), p(3, 600, 450)]);
     ctl.end([p(2, 400, 450), p(3, 600, 450)]);
     expect(sent.some((e) => e.t === "wh" && e.dy < 0)).toBe(true);
   });
+
+  it.each(["inertial", "touch", "touchpad"] as const)(
+    "small phone finger spacing (d0=50px) 2-finger vertical scroll with ±12..15px spacing jitter in %s mode locks scroll, not pinch",
+    (mode) => {
+      const { sent, zooms, ctl } = setupWithFrames(mode);
+      ctl.start([p(0, 170, 400), p(1, 220, 400)]); // d0 = 50px (typical phone CSS px)
+      vi.advanceTimersByTime(16);
+      // Both fingers scroll downward while spreading laterally by ±14px (Δd = +28px)
+      ctl.move([p(0, 156, 414), p(1, 234, 414)]);
+      vi.advanceTimersByTime(16);
+      ctl.move([p(0, 155, 455), p(1, 235, 455)]);
+      ctl.end([p(0, 155, 455), p(1, 235, 455)]);
+
+      expect(zooms).toEqual([]);
+      expect(ctl.zoom.scale).toBe(1);
+      expect(sent.some((e) => e.t === "wh" && e.dy > 0)).toBe(true);
+    },
+  );
+
+  it.each(["inertial", "touch", "touchpad"] as const)(
+    "angled 2-finger vertical launch with leading finger jump and slight opposite settle/lag in %s mode commits to scroll, not pinch",
+    (mode) => {
+      // Case 1: Second finger jitters 4.5px opposite while leading finger scrolls 25px down
+      {
+        const { sent, zooms, ctl } = setupWithFrames(mode);
+        ctl.start([p(0, 180, 400), p(1, 210, 460)]); // angled d0 ~ 67px
+        vi.advanceTimersByTime(16);
+        ctl.move([p(0, 180, 425), p(1, 210, 455.5)]);
+        vi.advanceTimersByTime(16);
+        ctl.move([p(0, 180, 460), p(1, 210, 490)]);
+        ctl.end([p(0, 180, 460), p(1, 210, 490)]);
+
+        expect(zooms).toEqual([]);
+        expect(ctl.zoom.scale).toBe(1);
+        expect(sent.some((e) => e.t === "wh" && e.dy > 0)).toBe(true);
+      }
+
+      // Case 2: Leading finger bursts 35px while lagging finger only moved 2px (< DIRECTION_MIN_MOVE_PX)
+      {
+        const { sent, zooms, ctl } = setupWithFrames(mode);
+        ctl.start([p(2, 180, 400), p(3, 198, 468)]); // steeply staggered d0 ~ 70px
+        vi.advanceTimersByTime(16);
+        ctl.move([p(2, 180, 435), p(3, 198, 470)]);
+        vi.advanceTimersByTime(16);
+        ctl.move([p(2, 180, 470), p(3, 198, 505)]);
+        ctl.end([p(2, 180, 470), p(3, 198, 505)]);
+
+        expect(zooms).toEqual([]);
+        expect(ctl.zoom.scale).toBe(1);
+        expect(sent.some((e) => e.t === "wh" && e.dy > 0)).toBe(true);
+      }
+    },
+  );
+
+  it.each(["inertial", "touch", "touchpad"] as const)(
+    "staggered touchdown refreshes existing touch coordinates from activeTouches before beginTwo in %s mode",
+    (mode) => {
+      const { sent, zooms, ctl } = setupWithFrames(mode);
+      // Finger 0 lands first at (180, 400)
+      ctl.start([p(0, 180, 400)], [p(0, 180, 400)]);
+      vi.advanceTimersByTime(16);
+      // Finger 0 already slid down to (180, 424) by the time Finger 1 lands at (230, 424)
+      // (delivered via activeTouches without a separate prior touchmove for Finger 0)
+      ctl.start([p(1, 230, 424)], [p(0, 180, 424), p(1, 230, 424)]);
+      vi.advanceTimersByTime(16);
+      ctl.move([p(0, 180, 444), p(1, 230, 444)]);
+      vi.advanceTimersByTime(16);
+      ctl.move([p(0, 180, 474), p(1, 230, 474)]);
+      ctl.end([p(0, 180, 474), p(1, 230, 474)], []);
+
+      expect(zooms).toEqual([]);
+      expect(ctl.zoom.scale).toBe(1);
+      const whEvents = sent.filter((e): e is Extract<InputEvent, { t: "wh" }> => e.t === "wh");
+      expect(whEvents.length).toBeGreaterThanOrEqual(2);
+      expect(whEvents.every((e) => e.dy > 0)).toBe(true);
+    },
+  );
+
+  it.each(["inertial", "touch", "touchpad"] as const)(
+    "micro accidental zoom (1.03..1.04x) snaps cleanly to 1.0x so subsequent 2-finger scroll in %s mode is never trapped in pan",
+    (mode) => {
+      const { sent, ctl } = setupWithFrames(mode);
+      ctl.setZoom({ scale: 1.035, tx: -15, ty: -12 });
+      expect(ctl.zoom).toEqual({ scale: 1, tx: 0, ty: 0 });
+
+      ctl.start([p(0, 200, 500), p(1, 260, 500)]);
+      ctl.move([p(0, 200, 460), p(1, 260, 460)]);
+      ctl.end([p(0, 200, 460), p(1, 260, 460)]);
+
+      expect(ctl.zoom.scale).toBe(1);
+      expect(sent.some((e) => e.t === "wh" && e.dy < 0)).toBe(true);
+    },
+  );
 
   it("matches wheel zoom ceiling (MAX_WHEEL_ZOOM) with touch pinch ceiling (MAX_ZOOM = 5)", () => {
     expect(MAX_WHEEL_ZOOM).toBe(5);
@@ -928,12 +1031,14 @@ describe("three-finger selection / drag across touch modes", () => {
     ctl.start([p(0, 400, 500)]); // t=0
     vi.advanceTimersByTime(20);
     ctl.start([p(1, 600, 500)]); // t=20ms -> beginTwo (d0=200)
-    vi.advanceTimersByTime(15);
-    // Opposing spread (+36px -> 1.18x micro-pinch) before 3rd finger arrives at t=55ms
-    ctl.move([p(0, 382, 500), p(1, 618, 500)]);
-    expect(ctl.zoom.scale).toBeCloseTo(1.18, 2);
+    vi.advanceTimersByTime(10);
+    // Confirmed 2-frame opposing spread (+42px -> +48px => 1.24x micro-pinch, < 0.35 rollback cap) before 3rd finger arrives
+    ctl.move([p(0, 379, 500), p(1, 621, 500)]);
+    vi.advanceTimersByTime(10);
+    ctl.move([p(0, 376, 500), p(1, 624, 500)]);
+    expect(ctl.zoom.scale).toBeCloseTo(1.24, 2);
 
-    vi.advanceTimersByTime(20); // t=55ms (35ms since twoStartAt <= 75ms, delta < 0.25)
+    vi.advanceTimersByTime(15); // t=55ms (35ms since twoStartAt <= 75ms, delta < 0.35)
     ctl.start([p(2, 500, 520)]);
     expect(ctl.zoom).toEqual({ scale: 1, tx: 0, ty: 0 });
 
@@ -965,12 +1070,13 @@ describe("three-finger selection / drag across touch modes", () => {
       expect(sent).toEqual([]);
     }
 
-    // Case B: > 100ms elapsed even with small scale delta (1.15x)
+    // Case B: > 100ms elapsed even with small scale delta (1.24x)
     {
       const { sent, ctl } = setupWithFrames("touchpad");
       ctl.start([p(0, 400, 500), p(1, 600, 500)]);
       vi.advanceTimersByTime(110);
-      ctl.move([p(0, 385, 500), p(1, 615, 500)]); // 1.15x
+      ctl.move([p(0, 379, 500), p(1, 621, 500)]); // confirm frame 1 (+42px)
+      ctl.move([p(0, 376, 500), p(1, 624, 500)]); // confirm frame 2 (+48px -> 1.24x)
       ctl.start([p(2, 500, 650)]);
       ctl.move([p(0, 350, 500), p(1, 650, 500), p(2, 500, 600)]);
       expect(ctl.zoom.scale).toBe(1.5);

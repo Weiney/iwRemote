@@ -627,11 +627,15 @@ export function VideoStage({
     let lastIndirectScrollAt = -Infinity;
     let gestureBaseZoom: ZoomState | null = null;
     let gestureAnchor = { x: 0, y: 0 };
+    let gestureZoomCommitted = false;
+    let webkitGestureBlocked = false;
     let activeTouchCount = 0;
     let lastTouchEventAt = -Infinity;
     resetTouchGestureStateRef.current = () => {
       activeTouchCount = 0;
       gestureBaseZoom = null;
+      gestureZoomCommitted = false;
+      webkitGestureBlocked = false;
     };
 
     const shouldIgnoreWebkitGesture = () =>
@@ -696,10 +700,13 @@ export function VideoStage({
 
     const onGestureStart = (ev: Event) => {
       ev.preventDefault();
+      gestureZoomCommitted = false;
       if (shouldIgnoreWebkitGesture()) {
         gestureBaseZoom = null;
+        webkitGestureBlocked = true;
         return;
       }
+      webkitGestureBlocked = false;
       const props = readGestureEventProps(ev);
       gestureBaseZoom = { ...zoomRef.current };
       gestureAnchor = { x: props.clientX ?? 0, y: props.clientY ?? 0 };
@@ -707,12 +714,17 @@ export function VideoStage({
 
     const onGestureChange = (ev: Event) => {
       ev.preventDefault();
-      if (shouldIgnoreWebkitGesture()) {
+      if (shouldIgnoreWebkitGesture() || webkitGestureBlocked || !gestureBaseZoom) {
         gestureBaseZoom = null;
+        gestureZoomCommitted = false;
         return;
       }
       const props = readGestureEventProps(ev);
-      const base = gestureBaseZoom ?? zoomRef.current;
+      if (!gestureZoomCommitted && Math.abs(props.scale - 1) < 0.04) {
+        return;
+      }
+      gestureZoomCommitted = true;
+      const base = gestureBaseZoom;
       const sr = stageEl.getBoundingClientRect();
       applyZoom(
         computeAnchoredZoom(
@@ -728,6 +740,8 @@ export function VideoStage({
     const onGestureEnd = (ev: Event) => {
       ev.preventDefault();
       gestureBaseZoom = null;
+      gestureZoomCommitted = false;
+      webkitGestureBlocked = false;
     };
 
     const onTouchStart = (e: TouchEvent) => {
@@ -744,6 +758,8 @@ export function VideoStage({
       if (penCtlRef.current?.isActive()) {
         activeTouchCount = 0;
         gestureBaseZoom = null;
+        gestureZoomCommitted = false;
+        webkitGestureBlocked = true;
         return;
       }
       const changed = mapTouches(e.changedTouches);
@@ -752,6 +768,8 @@ export function VideoStage({
       activeTouchCount = active?.length ?? 0;
       lastTouchEventAt = Date.now();
       gestureBaseZoom = null;
+      gestureZoomCommitted = false;
+      webkitGestureBlocked = true;
       touchCtlRef.current?.start(changed, active);
     };
     const onTouchMove = (e: TouchEvent) => {
@@ -795,11 +813,21 @@ export function VideoStage({
       if (isAuxOrNavButton(e.button)) e.preventDefault();
     };
 
+    const viewerEl = stageEl.closest(".iwr-viewer");
+    const preventViewerNativeZoom = (ev: Event) => {
+      ev.preventDefault();
+    };
+
     window.addEventListener("iwr:indirect-scroll", onIndirectScroll);
     stageEl.addEventListener("wheel", onWheel, { passive: false });
     stageEl.addEventListener("gesturestart", onGestureStart, { passive: false });
     stageEl.addEventListener("gesturechange", onGestureChange, { passive: false });
     stageEl.addEventListener("gestureend", onGestureEnd, { passive: false });
+    if (viewerEl && viewerEl !== stageEl) {
+      viewerEl.addEventListener("gesturestart", preventViewerNativeZoom, { passive: false });
+      viewerEl.addEventListener("gesturechange", preventViewerNativeZoom, { passive: false });
+      viewerEl.addEventListener("gestureend", preventViewerNativeZoom, { passive: false });
+    }
     stageEl.addEventListener("touchstart", onTouchStart, { passive: false });
     stageEl.addEventListener("touchmove", onTouchMove, { passive: false });
     stageEl.addEventListener("touchend", onTouchEnd, { passive: false });
@@ -812,6 +840,11 @@ export function VideoStage({
       stageEl.removeEventListener("gesturestart", onGestureStart);
       stageEl.removeEventListener("gesturechange", onGestureChange);
       stageEl.removeEventListener("gestureend", onGestureEnd);
+      if (viewerEl && viewerEl !== stageEl) {
+        viewerEl.removeEventListener("gesturestart", preventViewerNativeZoom);
+        viewerEl.removeEventListener("gesturechange", preventViewerNativeZoom);
+        viewerEl.removeEventListener("gestureend", preventViewerNativeZoom);
+      }
       stageEl.removeEventListener("touchstart", onTouchStart);
       stageEl.removeEventListener("touchmove", onTouchMove);
       stageEl.removeEventListener("touchend", onTouchEnd);

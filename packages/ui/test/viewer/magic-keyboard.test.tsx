@@ -552,4 +552,73 @@ describe("WebKit Meta stuck-key fix, swapCmdCtrl, button focus trap, keysink & i
     expect(canvasWrap.style.transform).toContain("scale(1.6)");
     expect(peer.inputs.some((e) => e.t === "wh")).toBe(true);
   });
+
+  it("blocks late unpaired WebKit gesturechange (>180ms after touch) when gesturestart was suppressed, and ignores sub-0.04 scale jitter", async () => {
+    const { container } = await renderConnected();
+    const stage = await screen.findByTestId("viewer-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 800,
+      width: 1000,
+      height: 800,
+      toJSON: () => ({}),
+    });
+
+    const baseNow = 80_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    const canvasWrap = container.querySelector(".iwr-stage__canvas") as HTMLElement;
+
+    // 1. Touchscreen 2-finger start suppresses concurrent gesturestart (webkitGestureBlocked = true, gestureBaseZoom = null)
+    const t0 = { identifier: 0, clientX: 400, clientY: 500 };
+    const t1 = { identifier: 1, clientX: 460, clientY: 500 };
+    fireEvent.touchStart(stage, { touches: [t0, t1], changedTouches: [t0, t1] });
+
+    const gStartBlocked = new Event("gesturestart", { bubbles: true, cancelable: true });
+    Object.defineProperty(gStartBlocked, "scale", { value: 1 });
+    act(() => void stage.dispatchEvent(gStartBlocked));
+
+    // Touches cancel/end, then >180ms later a stray/late gesturechange fires without a new gesturestart
+    fireEvent.touchCancel(stage, { touches: [], changedTouches: [t0, t1] });
+    nowSpy.mockReturnValue(baseNow + 300);
+
+    const gChangeLate = new Event("gesturechange", { bubbles: true, cancelable: true });
+    Object.defineProperty(gChangeLate, "scale", { value: 1.9 });
+    Object.defineProperty(gChangeLate, "clientX", { value: 500 });
+    Object.defineProperty(gChangeLate, "clientY", { value: 400 });
+    act(() => void stage.dispatchEvent(gChangeLate));
+
+    expect(gChangeLate.defaultPrevented).toBe(true);
+    expect(canvasWrap.style.transform).toBe("");
+
+    // Complete blocked cycle with gestureend
+    act(() => void stage.dispatchEvent(new Event("gestureend", { bubbles: true, cancelable: true })));
+
+    // 2. Fresh trackpad gesturestart + sub-deadband scale jitter (1.02) does not zoom until >= 0.04 delta
+    const gStartTp = new Event("gesturestart", { bubbles: true, cancelable: true });
+    Object.defineProperty(gStartTp, "scale", { value: 1 });
+    Object.defineProperty(gStartTp, "clientX", { value: 500 });
+    Object.defineProperty(gStartTp, "clientY", { value: 400 });
+
+    const gChangeTiny = new Event("gesturechange", { bubbles: true, cancelable: true });
+    Object.defineProperty(gChangeTiny, "scale", { value: 1.02 });
+
+    act(() => {
+      stage.dispatchEvent(gStartTp);
+      stage.dispatchEvent(gChangeTiny);
+    });
+    expect(canvasWrap.style.transform).toBe("");
+
+    // Once trackpad scale crosses 0.04 deadband, zoom engages cleanly
+    const gChangeReal = new Event("gesturechange", { bubbles: true, cancelable: true });
+    Object.defineProperty(gChangeReal, "scale", { value: 1.3 });
+    act(() => {
+      stage.dispatchEvent(gChangeReal);
+      stage.dispatchEvent(new Event("gestureend", { bubbles: true, cancelable: true }));
+    });
+    expect(canvasWrap.style.transform).toContain("scale(1.3)");
+  });
 });
