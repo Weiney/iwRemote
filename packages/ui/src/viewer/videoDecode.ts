@@ -299,4 +299,5 @@ export {
   type H264CanvasDecoder,
   type H264CanvasDecoderCallbacks,
   type H264EnqueueInput,
+  type H264FallbackReason,
 } from "./h264Decode";

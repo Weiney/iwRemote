@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use iwr_protocol::H264_FLAG_KEYFRAME;
 
 use crate::encode::validate_rgba_frame;
+use crate::h264::h264_level52_capped_fps;
 use crate::macos_vt_annexb::extract_annex_b_from_sample_buffer;
 use crate::macos_vt_ffi::{
     create_single_cf_dict, kCFBooleanFalse, kCFBooleanTrue,
@@ -15,9 +16,10 @@ use crate::macos_vt_ffi::{
     kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_RealTime, kVTEncodeFrameOptionKey_ForceKeyFrame,
     kVTProfileLevel_H264_Baseline_AutoLevel, release_arc_bgra_bytes, set_vt_f64_property,
-    set_vt_i32_property, CFRelease, CMTime, CVPixelBufferCreateWithBytes, CfGuard, OSStatus,
-    VTCompressionSessionCompleteFrames, VTCompressionSessionCreate,
-    VTCompressionSessionEncodeFrame, VTCompressionSessionInvalidate,
+    set_vt_i32_property, vt_h264_constrained_baseline_profile_level,
+    vt_low_latency_rate_control_key, CFRelease, CMTime,
+    CVPixelBufferCreateWithBytes, CfGuard, OSStatus, VTCompressionSessionCompleteFrames,
+    VTCompressionSessionCreate, VTCompressionSessionEncodeFrame, VTCompressionSessionInvalidate,
     VTCompressionSessionPrepareToEncodeFrames, VTSessionSetProperty, CM_TIME_INVALID,
     K_CM_VIDEO_CODEC_TYPE_H264, K_CV_PIXEL_FORMAT_TYPE_32_BGRA,
 };
@@ -25,7 +27,7 @@ use crate::{MacosPixelBuffer, RawRgbaFrame};
 
 const MAX_QUEUED_VT_OUTPUTS: usize = 8;
 const VT_ASYNC_WAIT_NORMAL: Duration = Duration::from_millis(50);
-const VT_ASYNC_WAIT_KEYFRAME: Duration = Duration::from_millis(250);
+const VT_ASYNC_WAIT_KEYFRAME: Duration = Duration::from_millis(500);
 
 type EncodedSample = Result<(u8, Vec<u8>), String>;
 
@@ -203,7 +205,7 @@ impl MacosVtH264Encoder {
     ) -> Result<bool, String> {
         let w_i32 = i32::try_from(width).map_err(|_| "width exceeds i32::MAX".to_string())?;
         let h_i32 = i32::try_from(height).map_err(|_| "height exceeds i32::MAX".to_string())?;
-        let fps_clamped = fps.clamp(15, 144);
+        let fps_clamped = h264_level52_capped_fps(width, height, fps);
         if self.session.is_some() && self.width == width && self.height == height {
             if let Some(ref sess) = self.session {
                 if self.fps != fps_clamped {
@@ -235,15 +237,18 @@ impl MacosVtH264Encoder {
         self.queue.clear();
 
         let queue_ptr = Arc::into_raw(Arc::clone(&self.queue));
+        let low_latency_spec = vt_low_latency_rate_control_key()
+            // SAFETY: [Category 8 — FFI] `kCFBooleanTrue` is a static CFBoolean constant.
+            .and_then(|key| create_single_cf_dict(key, unsafe { kCFBooleanTrue }));
         let mut raw_session: *mut c_void = null_mut();
-        // SAFETY: [Category 8 — FFI] Creates a H.264 `VTCompressionSessionRef` with `Arc`-backed async output queue.
-        let rc = unsafe {
+        // SAFETY: [Category 8 — FFI] Creates a low-latency H.264 `VTCompressionSessionRef` with `Arc`-backed async output queue.
+        let mut rc = unsafe {
             VTCompressionSessionCreate(
                 null(),
                 w_i32,
                 h_i32,
                 K_CM_VIDEO_CODEC_TYPE_H264,
-                null(),
+                low_latency_spec.as_ref().map_or(null(), |g| g.0),
                 null(),
                 null(),
                 Some(vt_output_callback),
@@ -251,6 +256,24 @@ impl MacosVtH264Encoder {
                 &mut raw_session,
             )
         };
+        if (rc != 0 || raw_session.is_null()) && low_latency_spec.is_some() {
+            raw_session = null_mut();
+            // SAFETY: [Category 8 — FFI] Fallback to default encoder specification when low-latency rate control is unsupported (e.g. paravirtualized macOS VMs).
+            rc = unsafe {
+                VTCompressionSessionCreate(
+                    null(),
+                    w_i32,
+                    h_i32,
+                    K_CM_VIDEO_CODEC_TYPE_H264,
+                    null(),
+                    null(),
+                    null(),
+                    Some(vt_output_callback),
+                    queue_ptr.cast_mut().cast(),
+                    &mut raw_session,
+                )
+            };
+        }
         if rc != 0 || raw_session.is_null() {
             // SAFETY: [Category 12 — Single Free] Reclaim `queue_ptr` immediately on session creation failure.
             let _ = unsafe { Arc::from_raw(queue_ptr) };
@@ -261,6 +284,7 @@ impl MacosVtH264Encoder {
             raw: raw_session,
             queue_ptr,
         };
+        let profile_level = vt_h264_constrained_baseline_profile_level();
         // SAFETY: [Category 8 — FFI] Configures real-time low-latency non-reordered H.264 properties on `inner.raw`.
         unsafe {
             let _ = VTSessionSetProperty(
@@ -273,11 +297,21 @@ impl MacosVtH264Encoder {
                 kVTCompressionPropertyKey_AllowFrameReordering,
                 kCFBooleanFalse,
             );
-            let _ = VTSessionSetProperty(
+            let profile_rc = VTSessionSetProperty(
                 inner.raw,
                 kVTCompressionPropertyKey_ProfileLevel,
-                kVTProfileLevel_H264_Baseline_AutoLevel,
+                profile_level,
             );
+            if profile_rc != 0 {
+                // Apple's software H.264 encoder (e.g. paravirtualized macOS VMs) rejects
+                // ConstrainedBaseline with kVTParameterErr (-12902) and leaves ProfileLevel
+                // unset unless we explicitly fall back to Baseline_AutoLevel.
+                let _ = VTSessionSetProperty(
+                    inner.raw,
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    kVTProfileLevel_H264_Baseline_AutoLevel,
+                );
+            }
             let _ = set_vt_i32_property(inner.raw, kVTCompressionPropertyKey_MaxFrameDelayCount, 1);
             let _ = set_vt_f64_property(
                 inner.raw,
@@ -323,7 +357,8 @@ impl MacosVtH264Encoder {
                 .min(100_000_000),
         )
         .unwrap_or(8_000_000);
-        let recreated = self.ensure_session(width, height, bitrate_bps, fps)?;
+        let fps_capped = h264_level52_capped_fps(width, height, fps);
+        let recreated = self.ensure_session(width, height, bitrate_bps, fps_capped)?;
         let effective_force = force_keyframe || recreated;
 
         let frame_props = if effective_force {
@@ -333,7 +368,7 @@ impl MacosVtH264Encoder {
             None
         };
         let props_ref = frame_props.as_ref().map_or(null(), |g| g.0);
-        let timescale = i32::try_from(fps.clamp(15, 144)).unwrap_or(60) * 1_000;
+        let timescale = i32::try_from(fps_capped).unwrap_or(60) * 1_000;
         let pts = CMTime::valid(self.pts_counter * 1_000, timescale);
         let dur = CMTime::valid(1_000, timescale);
         self.pts_counter = self.pts_counter.wrapping_add(1);

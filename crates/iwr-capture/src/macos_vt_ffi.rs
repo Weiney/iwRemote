@@ -1,6 +1,6 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
 use std::ptr::null;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) type CFTypeRef = *const c_void;
 pub(crate) type CFStringRef = *const c_void;
@@ -177,6 +177,43 @@ pub(crate) fn create_single_cf_dict(key: CFStringRef, value: CFTypeRef) -> Optio
         )
     };
     (!dict.is_null()).then_some(CfGuard(dict))
+}
+
+fn lookup_cf_string_symbol(symbol: &CStr) -> Option<CFStringRef> {
+    // SAFETY: [Category 8 — FFI] `symbol` is a NUL-terminated exported `CFStringRef` symbol name in loaded Apple frameworks.
+    let addr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast::<c_char>()) };
+    if addr.is_null() {
+        return None;
+    }
+    // SAFETY: [Category 8 — FFI] Exported CoreFoundation string constants are `CFStringRef` globals stored at `addr`.
+    let cf_ref = unsafe { *addr.cast::<CFStringRef>() };
+    (!cf_ref.is_null()).then_some(cf_ref)
+}
+
+/// Runtime lookup for `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` (macOS 11.3+).
+/// Enabling low-latency rate control causes Apple VideoToolbox to emit SPS VUI
+/// `bitstream_restriction_flag=1` with `max_num_reorder_frames=0`, which Apple WebKit's
+/// WebCodecs `VideoDecoder` requires to output frame #1 immediately instead of buffering 16 frames.
+pub(crate) fn vt_low_latency_rate_control_key() -> Option<CFStringRef> {
+    static KEY: OnceLock<usize> = OnceLock::new();
+    let raw = *KEY.get_or_init(|| {
+        lookup_cf_string_symbol(c"kVTVideoEncoderSpecification_EnableLowLatencyRateControl")
+            .map_or(0, |p| p as usize)
+    });
+    (raw != 0).then_some(raw as CFStringRef)
+}
+
+/// Runtime lookup for `kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel`, falling back to
+/// `kVTProfileLevel_H264_Baseline_AutoLevel` when unavailable.
+pub(crate) fn vt_h264_constrained_baseline_profile_level() -> CFStringRef {
+    static PROFILE: OnceLock<usize> = OnceLock::new();
+    let raw = *PROFILE.get_or_init(|| {
+        // SAFETY: [Category 8 — FFI] Static VideoToolbox `CFStringRef` fallback constant.
+        let fallback = unsafe { kVTProfileLevel_H264_Baseline_AutoLevel };
+        lookup_cf_string_symbol(c"kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel")
+            .unwrap_or(fallback) as usize
+    });
+    raw as CFStringRef
 }
 
 pub(crate) fn set_vt_i32_property(session: *mut c_void, key: CFStringRef, val: i32) -> OSStatus {

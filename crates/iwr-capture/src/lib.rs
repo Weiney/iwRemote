@@ -52,7 +52,7 @@ pub use encode::{
     jpeg_quality_for_settings, streaming_jpeg_quality, target_fps_for_settings, EncodedFrame,
     TiledStreamEncoder,
 };
-pub use h264::{h264_bitrate_kbps_for_settings, H264StreamEncoder};
+pub use h264::{h264_bitrate_kbps_for_settings, h264_level52_capped_fps, H264StreamEncoder};
 #[cfg(target_os = "macos")]
 pub use macos_pixel_buffer::MacosPixelBuffer;
 pub use synthetic::{

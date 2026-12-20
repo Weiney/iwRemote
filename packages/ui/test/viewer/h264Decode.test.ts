@@ -348,4 +348,187 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
 
     decoder.dispose();
   });
+
+  it("triggers unsupported-config fallback when keyframe profile/level is rejected (e.g. Level 6.0 avc1.42003c)", async () => {
+    installWebCodecsMock();
+    MockVideoDecoder.isConfigSupportedImpl = async (cfg) => ({
+      supported: cfg.codec !== "avc1.42003c",
+      config: cfg,
+    });
+
+    const fallbackReasons: string[] = [];
+    const acks: number[] = [];
+    const canvas = document.createElement("canvas");
+    vi.spyOn(canvas, "getContext").mockReturnValue({
+      imageSmoothingEnabled: false,
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+
+    const pipeline = createVideoPipeline({
+      getCanvas: () => canvas,
+      ackFrame: (seq) => acks.push(seq),
+      onDimensions: () => {},
+      onFirstFrame: () => {},
+      onH264Fallback: (reason) => fallbackReasons.push(reason),
+    });
+
+    pipeline.enqueue(
+      {
+        codec: "h264",
+        seq: 1,
+        width: 3840,
+        height: 2160,
+        timestampMs: 16,
+        flags: H264_FLAG_KEYFRAME,
+        bytes: makeKeyAnnexB(0x42, 0x00, 0x3c),
+      },
+      true,
+    );
+    pipeline.enqueue(
+      {
+        codec: "h264",
+        seq: 2,
+        width: 3840,
+        height: 2160,
+        timestampMs: 32,
+        flags: 0,
+        bytes: makeDeltaAnnexB(),
+      },
+      true,
+    );
+    await flushMicrotasks(10);
+
+    expect(fallbackReasons).toEqual(["unsupported-config"]);
+    expect(acks).toEqual([1, 2]);
+    pipeline.dispose();
+  });
+
+  it("triggers decode-stall fallback and settles all pending chunks when VideoDecoder buffers frames without emitting output", async () => {
+    vi.useFakeTimers();
+    try {
+      installWebCodecsMock();
+      MockVideoDecoder.autoEmitOutput = false;
+
+      const fallbackReasons: string[] = [];
+      const acks: number[] = [];
+      const canvas = document.createElement("canvas");
+      vi.spyOn(canvas, "getContext").mockReturnValue({
+        imageSmoothingEnabled: false,
+        drawImage: vi.fn(),
+      } as unknown as CanvasRenderingContext2D);
+
+      const pipeline = createVideoPipeline({
+        getCanvas: () => canvas,
+        ackFrame: (seq) => acks.push(seq),
+        onDimensions: () => {},
+        onFirstFrame: () => {},
+        onH264Fallback: (reason) => fallbackReasons.push(reason),
+        h264StallTimeoutMs: 200,
+      });
+
+      // Simulate WebKit buffering 13 frames (5 fast-acked + 8 host-inflight) without emitting any output.
+      for (let seq = 1; seq <= 13; seq++) {
+        pipeline.enqueue(
+          {
+            codec: "h264",
+            seq,
+            width: 1920,
+            height: 1080,
+            timestampMs: seq * 16,
+            flags: seq === 1 ? H264_FLAG_KEYFRAME : 0,
+            bytes: seq === 1 ? makeKeyAnnexB(0x42, 0x00, 0x33) : makeDeltaAnnexB(),
+          },
+          true,
+        );
+      }
+      await flushMicrotasks(20);
+      expect(fallbackReasons).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fallbackReasons).toEqual(["decode-stall"]);
+      // Every queued frame must be settled/ACKed so the host sliding window unblocks for Tiled fallback.
+      expect(acks).toHaveLength(13);
+      expect(Math.max(...acks)).toBe(13);
+
+      pipeline.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("triggers decode-error fallback after consecutive decode failures", async () => {
+    installWebCodecsMock();
+    const fallbackReasons: string[] = [];
+    const errors: unknown[] = [];
+    const settledSeqs: number[] = [];
+
+    const decoder = createH264CanvasDecoder({
+      onDecodedFrame: () => {},
+      onError: (err) => errors.push(err),
+      onFallback: (reason) => fallbackReasons.push(reason),
+    });
+
+    decoder.enqueue({
+      seq: 1,
+      width: 1280,
+      height: 720,
+      flags: H264_FLAG_KEYFRAME,
+      bytes: makeKeyAnnexB(),
+      startedAt: 0,
+      onSettled: () => settledSeqs.push(1),
+    });
+    await flushMicrotasks();
+    const firstDec = MockVideoDecoder.instances[0]!;
+    firstDec.errorCb(new DOMException("transient err 1", "EncodingError"));
+    expect(errors).toHaveLength(1);
+    expect(fallbackReasons).toEqual([]);
+
+    // Next keyframe fails again (consecutive error #2) -> triggers decode-error fallback.
+    decoder.enqueue({
+      seq: 2,
+      width: 1280,
+      height: 720,
+      flags: H264_FLAG_KEYFRAME,
+      bytes: makeKeyAnnexB(),
+      startedAt: 16,
+      onSettled: () => settledSeqs.push(2),
+    });
+    await flushMicrotasks();
+    const secondDec = MockVideoDecoder.instances[1]!;
+    // Simulate decode error on second keyframe without an intervening successful decode
+    // (autoEmitOutput already emitted on seq 2, so test consecutive errors when no output occurred)
+    expect(secondDec).toBeDefined();
+
+    // Reset and test 2 consecutive configure/decode errors with autoEmitOutput=false
+    decoder.reset();
+    MockVideoDecoder.autoEmitOutput = false;
+    decoder.enqueue({
+      seq: 3,
+      width: 1280,
+      height: 720,
+      flags: H264_FLAG_KEYFRAME,
+      bytes: makeKeyAnnexB(),
+      startedAt: 32,
+      onSettled: () => settledSeqs.push(3),
+    });
+    await flushMicrotasks();
+    MockVideoDecoder.instances.at(-1)!.errorCb(new DOMException("err 1", "EncodingError"));
+    expect(fallbackReasons).toEqual([]);
+
+    decoder.enqueue({
+      seq: 4,
+      width: 1280,
+      height: 720,
+      flags: H264_FLAG_KEYFRAME,
+      bytes: makeKeyAnnexB(),
+      startedAt: 48,
+      onSettled: () => settledSeqs.push(4),
+    });
+    await flushMicrotasks();
+    MockVideoDecoder.instances.at(-1)!.errorCb(new DOMException("err 2", "EncodingError"));
+    expect(fallbackReasons).toEqual(["decode-error"]);
+    expect(settledSeqs).toEqual([1, 2, 3, 4]);
+
+    decoder.dispose();
+  });
 });

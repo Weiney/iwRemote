@@ -18,6 +18,24 @@ const H264_LOSSLESS_SETTLE_DELAY: Duration = Duration::from_millis(180);
 /// Retina displays never stall the stream with multi-megabyte full-screen PNG frames.
 pub const H264_MAX_LOSSLESS_SETTLE_PIXELS: u64 = 1_048_576;
 pub const H264_MAX_LOSSLESS_SETTLE_BYTES: usize = 512 * 1024;
+/// H.264 Level 5.2 (`level_idc = 52 / 0x34`) macroblock rate ceiling with 5% headroom
+/// (ITU-T H.264 Table A-1 max is 2,073,600 MB/s; keeping ~1,969,920 MB/s caps 3840x2160
+/// to 60 fps = Level 5.2 while keeping 1080p, tablet 2420x1668, and phone 1320x2322
+/// at full 120 fps, preventing VideoToolbox from promoting 4K@120 to Level 6.0 `avc1.42003c`
+/// which Apple WebKit `VideoDecoder.isConfigSupported` rejects).
+const H264_LEVEL52_SAFE_MBPS: u64 = 1_969_920;
+
+pub fn h264_level52_capped_fps(width: u32, height: u32, requested_fps: u32) -> u32 {
+    let clamped = requested_fps.clamp(15, 144);
+    if width == 0 || height == 0 {
+        return clamped;
+    }
+    let mb_w = u64::from(width.div_ceil(16));
+    let mb_h = u64::from(height.div_ceil(16));
+    let frame_mbs = mb_w.saturating_mul(mb_h).max(1);
+    let max_fps = u32::try_from((H264_LEVEL52_SAFE_MBPS / frame_mbs).clamp(15, 144)).unwrap_or(60);
+    clamped.min(max_fps)
+}
 
 pub fn h264_bitrate_kbps_for_settings(settings: &QualitySettings, abr_scale_permille: u16) -> u32 {
     let base_kbps = match settings.preset {
