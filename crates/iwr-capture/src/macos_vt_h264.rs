@@ -15,8 +15,9 @@ use crate::macos_vt_ffi::{
     kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxFrameDelayCount,
     kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_RealTime, kVTEncodeFrameOptionKey_ForceKeyFrame,
-    release_arc_bgra_bytes, set_vt_f64_property, set_vt_i32_property,
-    vt_h264_constrained_baseline_profile_level, vt_low_latency_rate_control_key, CFRelease, CMTime,
+    kVTProfileLevel_H264_Baseline_AutoLevel, release_arc_bgra_bytes, set_vt_f64_property,
+    set_vt_i32_property, vt_h264_constrained_baseline_profile_level,
+    vt_low_latency_rate_control_key, CFRelease, CMTime,
     CVPixelBufferCreateWithBytes, CfGuard, OSStatus, VTCompressionSessionCompleteFrames,
     VTCompressionSessionCreate, VTCompressionSessionEncodeFrame, VTCompressionSessionInvalidate,
     VTCompressionSessionPrepareToEncodeFrames, VTSessionSetProperty, CM_TIME_INVALID,
@@ -26,7 +27,7 @@ use crate::{MacosPixelBuffer, RawRgbaFrame};
 
 const MAX_QUEUED_VT_OUTPUTS: usize = 8;
 const VT_ASYNC_WAIT_NORMAL: Duration = Duration::from_millis(50);
-const VT_ASYNC_WAIT_KEYFRAME: Duration = Duration::from_millis(250);
+const VT_ASYNC_WAIT_KEYFRAME: Duration = Duration::from_millis(500);
 
 type EncodedSample = Result<(u8, Vec<u8>), String>;
 
@@ -296,11 +297,21 @@ impl MacosVtH264Encoder {
                 kVTCompressionPropertyKey_AllowFrameReordering,
                 kCFBooleanFalse,
             );
-            let _ = VTSessionSetProperty(
+            let profile_rc = VTSessionSetProperty(
                 inner.raw,
                 kVTCompressionPropertyKey_ProfileLevel,
                 profile_level,
             );
+            if profile_rc != 0 {
+                // Apple's software H.264 encoder (e.g. paravirtualized macOS VMs) rejects
+                // ConstrainedBaseline with kVTParameterErr (-12902) and leaves ProfileLevel
+                // unset unless we explicitly fall back to Baseline_AutoLevel.
+                let _ = VTSessionSetProperty(
+                    inner.raw,
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    kVTProfileLevel_H264_Baseline_AutoLevel,
+                );
+            }
             let _ = set_vt_i32_property(inner.raw, kVTCompressionPropertyKey_MaxFrameDelayCount, 1);
             let _ = set_vt_f64_property(
                 inner.raw,
