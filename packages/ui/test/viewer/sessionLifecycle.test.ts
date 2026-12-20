@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockAdapter } from "../../src/dev/mock-adapter";
 import {
+  buildControllerPeerOptions,
   computeViewportAutoOutputScalePermille,
   LIFECYCLE_RESUME_COALESCE_MS,
   subscribeSessionLifecycle,
@@ -146,5 +147,71 @@ describe("sessionLifecycle", () => {
     expect(fired).toHaveLength(2);
 
     off();
+  });
+
+  it("sets preferVirtualDisplay=false for normal desktop control and true when virtualDisplay is requested", async () => {
+    const desktopAdapter = createMockAdapter({ kind: "desktop", platform: "macos" });
+    const desktopSettings = await desktopAdapter.getSettings();
+
+    const desktopDefault = buildControllerPeerOptions({
+      sessionId: "sess-desktop-phys",
+      params: { sessionId: "sess-desktop-phys", addr: "127.0.0.1:21120", mode: "control" },
+      adapter: desktopAdapter,
+      settings: desktopSettings,
+      password: undefined,
+      pinnedFingerprint: undefined,
+      resumeToken: null,
+    });
+    expect(desktopDefault.preferVirtualDisplay).toBe(false);
+
+    const desktopOptIn = buildControllerPeerOptions({
+      sessionId: "sess-desktop-vd",
+      params: {
+        sessionId: "sess-desktop-vd",
+        addr: "127.0.0.1:21120",
+        mode: "control",
+        virtualDisplay: "auto",
+      },
+      adapter: desktopAdapter,
+      settings: desktopSettings,
+      password: undefined,
+      pinnedFingerprint: undefined,
+      resumeToken: null,
+    });
+    expect(desktopOptIn.preferVirtualDisplay).toBe(true);
+
+    const mobileAdapter = createMockAdapter({ kind: "mobile", platform: "ios", canHost: false });
+    const mobileSettings = await mobileAdapter.getSettings();
+    const mobileAuto = buildControllerPeerOptions({
+      sessionId: "sess-mobile-vd",
+      params: {
+        sessionId: "sess-mobile-vd",
+        addr: "127.0.0.1:21120",
+        mode: "control",
+        virtualDisplay: "auto",
+      },
+      adapter: mobileAdapter,
+      settings: mobileSettings,
+      password: undefined,
+      pinnedFingerprint: undefined,
+      resumeToken: null,
+    });
+    expect(mobileAuto.preferVirtualDisplay).toBe(true);
+
+    const viewOnly = buildControllerPeerOptions({
+      sessionId: "sess-view",
+      params: {
+        sessionId: "sess-view",
+        addr: "127.0.0.1:21120",
+        mode: "view",
+        virtualDisplay: "auto",
+      },
+      adapter: mobileAdapter,
+      settings: mobileSettings,
+      password: undefined,
+      pinnedFingerprint: undefined,
+      resumeToken: null,
+    });
+    expect(viewOnly.preferVirtualDisplay).toBe(false);
   });
 });

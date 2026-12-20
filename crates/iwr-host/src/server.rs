@@ -157,6 +157,7 @@ struct LiveSessionRecord {
     permissions: Permissions,
     active_display_id: String,
     active_display_is_virtual: bool,
+    wants_virtual_display: bool,
     viewport: Option<ClientViewport>,
     auth_kind: SessionAuthKind,
     unattended_curtain_activated: bool,
@@ -524,6 +525,7 @@ impl SharedHostState {
         authenticated: bool,
         permissions: Permissions,
         active_display_id: String,
+        wants_virtual_display: bool,
         control_lock_update: Option<bool>,
         viewport: Option<ClientViewport>,
         auth_kind: SessionAuthKind,
@@ -555,6 +557,7 @@ impl SharedHostState {
                     permissions,
                     active_display_id,
                     active_display_is_virtual,
+                    wants_virtual_display,
                     viewport,
                     auth_kind,
                     unattended_curtain_activated,
@@ -596,6 +599,26 @@ impl SharedHostState {
             rec.active_display_id = display_id;
             rec.active_display_is_virtual = active_display_is_virtual;
         }
+    }
+
+    fn set_session_wants_virtual_display(&self, session_id: &str, wants: bool) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.get_mut(session_id) {
+            rec.wants_virtual_display = wants;
+        }
+    }
+
+    fn has_active_control_session_wanting_virtual_display(&self) -> bool {
+        if self.is_shutting_down() {
+            return false;
+        }
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().any(|r| {
+            r.authenticated
+                && r.summary.mode == SessionMode::Control
+                && r.permissions.control
+                && r.wants_virtual_display
+        })
     }
 
     fn set_session_viewport(&self, session_id: &str, viewport: ClientViewport) {
@@ -649,8 +672,10 @@ impl SharedHostState {
         if self.snug_writer.path().is_none() {
             return;
         }
-        let snug_installed = if !self.is_shutting_down() && self.has_active_desktop_sessions() {
-            is_snug_installed()
+        let snug_available = if !self.is_shutting_down()
+            && self.has_active_control_session_wanting_virtual_display()
+        {
+            self.fake_snug_companion || is_snug_installed()
         } else {
             false
         };
@@ -664,7 +689,7 @@ impl SharedHostState {
             let _ = self.snug_writer.write_cleared();
             return;
         }
-        let (controllers, active_display_id) = {
+        let (controllers, active_display_id, any_control_wants_virtual) = {
             let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let controllers: Vec<SnugControllerSnapshot> = guard
                 .values()
@@ -689,7 +714,13 @@ impl SharedHostState {
                         .find(|r| r.authenticated && !r.active_display_id.is_empty())
                 })
                 .map(|r| r.active_display_id.clone());
-            (controllers, preferred_display)
+            let any_wants_vd = guard.values().any(|r| {
+                r.authenticated
+                    && r.summary.mode == SessionMode::Control
+                    && r.permissions.control
+                    && r.wants_virtual_display
+            });
+            (controllers, preferred_display, any_wants_vd)
         };
         let present = !controllers.is_empty();
         let snapshot = SnugObservationSnapshot::build(
@@ -697,9 +728,10 @@ impl SharedHostState {
             if present { active_display_id } else { None },
             controllers,
         );
+        let allow_snug_assertion = present && any_control_wants_virtual && snug_available;
         let _ = self
             .snug_writer
-            .write_snapshot_with_snug_hint(&snapshot, Some(snug_installed));
+            .write_snapshot_with_snug_hint(&snapshot, Some(allow_snug_assertion));
     }
 
     fn remove_session_record(&self, session_id: &str) -> RemovedSessionInfo {
@@ -1823,6 +1855,7 @@ struct SessionVideoState {
     active_is_virtual: AtomicBool,
     last_announced_displays: Mutex<Vec<DisplayInfo>>,
     user_selected_display: AtomicBool,
+    wants_virtual_display: AtomicBool,
     snug_switched: AtomicBool,
     last_snug_companion: AtomicBool,
     session_started_at: Instant,
@@ -1883,10 +1916,25 @@ fn should_defer_display_while_locked(d: &DisplayInfo, defer_virtual_on_lock: boo
     is_snug_display(d) || (defer_virtual_on_lock && d.is_virtual == Some(true) && !d.primary)
 }
 
+fn resolve_initial_wants_virtual_display(
+    mode: SessionMode,
+    client_platform: Platform,
+    prefer_virtual_display: Option<bool>,
+) -> bool {
+    if mode != SessionMode::Control {
+        return false;
+    }
+    match prefer_virtual_display {
+        Some(pref) => pref,
+        None => matches!(client_platform, Platform::Ios | Platform::Android),
+    }
+}
+
 struct InitialDisplaySelectInput<'a> {
     is_control: bool,
     is_locked: bool,
     defer_virtual_on_lock: bool,
+    wants_virtual_display: bool,
     transferred_vd_id: Option<&'a str>,
     displays: &'a [DisplayInfo],
     vp_phys: (u32, u32, f64),
@@ -1894,7 +1942,7 @@ struct InitialDisplaySelectInput<'a> {
 
 fn select_initial_display_id(input: &InitialDisplaySelectInput<'_>) -> String {
     if !input.is_control {
-        return select_primary_display_id(input.displays);
+        return select_primary_physical_display_id(input.displays);
     }
     if input.is_locked {
         return input
@@ -1906,6 +1954,13 @@ fn select_initial_display_id(input: &InitialDisplaySelectInput<'_>) -> String {
                         && (cfg!(not(target_os = "macos")) || d.is_virtual != Some(true))
                 })
             })
+            .map(str::to_string)
+            .unwrap_or_else(|| select_primary_physical_display_id(input.displays));
+    }
+    if !input.wants_virtual_display {
+        return input
+            .transferred_vd_id
+            .filter(|vd_id| input.displays.iter().any(|d| d.id == *vd_id))
             .map(str::to_string)
             .unwrap_or_else(|| select_primary_physical_display_id(input.displays));
     }
@@ -2254,6 +2309,7 @@ pub(crate) async fn handle_ws_connection<S>(
                 ctl_hello.client,
                 ctl_hello.mode,
                 ctl_hello.viewport,
+                ctl_hello.prefer_virtual_display,
                 auth_kind,
                 permissions,
                 resume_token,
@@ -2591,6 +2647,7 @@ where
                         terminal: false,
                     },
                     String::new(),
+                    false,
                     None,
                     None,
                     SessionAuthKind::InteractiveApproval,
@@ -2723,6 +2780,7 @@ async fn run_authenticated_session<S>(
     client_info: HelloClientInfo,
     mode: SessionMode,
     hello_viewport: Option<ClientViewportInfo>,
+    hello_prefer_virtual_display: Option<bool>,
     auth_kind: SessionAuthKind,
     permissions: Permissions,
     resume_token: String,
@@ -2842,10 +2900,19 @@ where
         }
     }
 
+    let initial_wants_virtual_display = is_control
+        && (transferred_vd_id.is_some()
+            || resolve_initial_wants_virtual_display(
+                mode,
+                client_info.platform,
+                hello_prefer_virtual_display,
+            ));
+
     let mut initial_display_id = select_initial_display_id(&InitialDisplaySelectInput {
         is_control,
         is_locked: initial_lock_status.locked,
         defer_virtual_on_lock: cfg!(windows) && !state.fake_capture,
+        wants_virtual_display: initial_wants_virtual_display,
         transferred_vd_id: transferred_vd_id.as_deref(),
         displays: &initial_displays,
         vp_phys: (vp_phys_w, vp_phys_h, vp_scale),
@@ -2961,6 +3028,7 @@ where
         true,
         permissions,
         observed_display_id,
+        initial_wants_virtual_display,
         control_lock_update,
         initial_viewport.clone(),
         auth_kind,
@@ -2998,7 +3066,8 @@ where
         }));
     }
 
-    if matches!(mode, SessionMode::Control | SessionMode::View)
+    if initial_wants_virtual_display
+        && matches!(mode, SessionMode::Control | SessionMode::View)
         && cfg!(target_os = "macos")
         && !state.fake_capture
         && is_snug_installed()
@@ -3167,6 +3236,7 @@ where
         active_is_virtual: AtomicBool::new(initial_is_virtual),
         last_announced_displays: Mutex::new(initial_displays),
         user_selected_display: AtomicBool::new(false),
+        wants_virtual_display: AtomicBool::new(initial_wants_virtual_display),
         snug_switched: AtomicBool::new(initial_is_snug),
         last_snug_companion: AtomicBool::new(initial_snug_companion),
         session_started_at: Instant::now(),
@@ -4052,6 +4122,7 @@ struct SnugReconcileContext<'a> {
     current_active: &'a str,
     can_control: bool,
     user_selected: bool,
+    wants_virtual_display: bool,
     snug_switched: bool,
     allow_initial_attach: bool,
     viewport: Option<&'a ClientViewport>,
@@ -4059,7 +4130,7 @@ struct SnugReconcileContext<'a> {
 }
 
 fn resolve_snug_reconcile_target(ctx: &SnugReconcileContext<'_>) -> Option<String> {
-    if !ctx.can_control || ctx.user_selected {
+    if !ctx.can_control || ctx.user_selected || !ctx.wants_virtual_display {
         return None;
     }
     let active_entry = ctx.displays.iter().find(|d| d.id == ctx.current_active);
@@ -4141,6 +4212,7 @@ async fn execute_display_task(
         DisplayTask::ReconcileViewport => {
             if !video_state.can_control
                 || video_state.user_selected_display.load(Ordering::Acquire)
+                || !video_state.wants_virtual_display.load(Ordering::Acquire)
                 || video_state.screen_locked.load(Ordering::Acquire)
             {
                 let st = state.clone();
@@ -4192,6 +4264,7 @@ async fn execute_display_task(
                 current_active: &current_active,
                 can_control: video_state.can_control,
                 user_selected: false,
+                wants_virtual_display: video_state.wants_virtual_display.load(Ordering::Acquire),
                 snug_switched,
                 allow_initial_attach,
                 viewport: viewport_snap.as_ref(),
@@ -4379,6 +4452,9 @@ async fn execute_display_task(
                     .user_selected_display
                     .store(true, Ordering::Release);
                 video_state
+                    .wants_virtual_display
+                    .store(target_is_virtual, Ordering::Release);
+                video_state
                     .active_is_virtual
                     .store(target_is_virtual, Ordering::Release);
                 *video_state
@@ -4394,6 +4470,7 @@ async fn execute_display_task(
                     .fetch_add(1, Ordering::AcqRel)
                     + 1;
                 state.set_session_active_display(session_id, resolved.clone());
+                state.set_session_wants_virtual_display(session_id, target_is_virtual);
                 next_epoch
             };
             let st_sync = state.clone();
@@ -4493,6 +4570,17 @@ async fn execute_display_task(
             video_state
                 .display_reconcile_epoch
                 .fetch_add(1, Ordering::AcqRel);
+            if matches!(action, VirtualDisplayAction::Ensure) {
+                video_state
+                    .wants_virtual_display
+                    .store(true, Ordering::Release);
+                state.set_session_wants_virtual_display(session_id, true);
+            } else if matches!(action, VirtualDisplayAction::Remove) {
+                video_state
+                    .wants_virtual_display
+                    .store(false, Ordering::Release);
+                state.set_session_wants_virtual_display(session_id, false);
+            }
             let st = state.clone();
             let sid = session_id.to_string();
             let prev_active_id = video_state
@@ -4834,6 +4922,16 @@ async fn execute_display_task(
                         video_state
                             .display_reconcile_epoch
                             .fetch_add(1, Ordering::AcqRel);
+                        if matches!(action, VirtualDisplayAction::Ensure) {
+                            video_state
+                                .wants_virtual_display
+                                .store(false, Ordering::Release);
+                            state.set_session_wants_virtual_display(session_id, false);
+                            let st_sync = state.clone();
+                            drop(tokio::task::spawn_blocking(move || {
+                                st_sync.sync_snug_observation()
+                            }));
+                        }
                         let text = if cfg!(target_os = "macos") {
                             if is_snug_installed() {
                                 "Snug 已运行但未检测到启用的虚拟屏，请在 Mac 菜单栏 Snug 图标中开启手机屏或平板屏"
@@ -4863,9 +4961,17 @@ async fn execute_display_task(
                             .user_selected_display
                             .store(false, Ordering::Release);
                         video_state
+                            .wants_virtual_display
+                            .store(false, Ordering::Release);
+                        video_state
                             .snug_switched
                             .store(false, Ordering::Release);
-                        (select_primary_display_id(&displays), displays, None)
+                        state.set_session_wants_virtual_display(session_id, false);
+                        (
+                            select_primary_physical_display_id(&displays),
+                            displays,
+                            None,
+                        )
                     }
                     VdOutcome::Selected {
                         display,
@@ -7042,6 +7148,7 @@ struct PollDisplayReconcileInput<'a> {
     current_active: &'a str,
     can_control: bool,
     user_selected: bool,
+    wants_virtual_display: bool,
     snug_switched: bool,
     locked_now: bool,
     defer_virtual_on_lock: bool,
@@ -7104,13 +7211,19 @@ fn resolve_poll_display_reconcile(
     if active_entry.is_none() {
         let next_active = if input.privacy_curtain_active {
             input.current_active.to_string()
-        } else {
+        } else if input.wants_virtual_display {
             input
                 .session_virtual_display_id
                 .filter(|id| input.displays.iter().any(|d| d.id == *id))
                 .map(str::to_string)
                 .or_else(|| pick_best_snug_display(input.displays, vp_phys_w, vp_phys_h, vp_scale))
                 .unwrap_or_else(|| select_primary_display_id(input.displays))
+        } else {
+            input
+                .session_virtual_display_id
+                .filter(|id| input.displays.iter().any(|d| d.id == *id))
+                .map(str::to_string)
+                .unwrap_or_else(|| select_primary_physical_display_id(input.displays))
         };
         return PollDisplayReconcileDecision {
             next_active,
@@ -7141,6 +7254,7 @@ fn resolve_poll_display_reconcile(
         current_active: input.current_active,
         can_control: input.can_control,
         user_selected: input.user_selected,
+        wants_virtual_display: input.wants_virtual_display,
         snug_switched: input.snug_switched,
         allow_initial_attach,
         viewport: input.viewport,
@@ -7292,6 +7406,7 @@ async fn run_display_poll_tick(
         .clone();
     let active_entry = fresh_displays.iter().find(|d| d.id == current_active);
     let user_selected = ctx.video_state.user_selected_display.load(Ordering::Acquire);
+    let wants_virtual_display = ctx.video_state.wants_virtual_display.load(Ordering::Acquire);
     let snug_switched = ctx.video_state.snug_switched.load(Ordering::Acquire);
     let viewport_snap = ctx
         .video_state
@@ -7322,6 +7437,7 @@ async fn run_display_poll_tick(
         current_active: &current_active,
         can_control: ctx.video_state.can_control,
         user_selected,
+        wants_virtual_display,
         snug_switched,
         locked_now,
         defer_virtual_on_lock: ctx.defer_virtual_on_lock,
@@ -9543,6 +9659,7 @@ mod tests {
             active_is_virtual: AtomicBool::new(false),
             last_announced_displays: Mutex::new(state.cached_displays()),
             user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(false),
             snug_switched: AtomicBool::new(false),
             last_snug_companion: AtomicBool::new(false),
             session_started_at: Instant::now(),
@@ -9703,6 +9820,7 @@ mod tests {
             active_is_virtual: AtomicBool::new(false),
             last_announced_displays: Mutex::new(state.cached_displays()),
             user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(true),
             snug_switched: AtomicBool::new(false),
             last_snug_companion: AtomicBool::new(true),
             session_started_at: Instant::now(),
@@ -9913,6 +10031,7 @@ mod tests {
             active_is_virtual: AtomicBool::new(false),
             last_announced_displays: Mutex::new(state.cached_displays()),
             user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(false),
             snug_switched: AtomicBool::new(false),
             last_snug_companion: AtomicBool::new(false),
             session_started_at: Instant::now(),
@@ -10212,6 +10331,7 @@ mod tests {
             true,
             Permissions::default(),
             "synthetic-0".to_string(),
+            false,
             None,
             None,
             SessionAuthKind::TempPassword,
@@ -10304,6 +10424,7 @@ mod tests {
             true,
             Permissions::default(),
             "cg-10".to_string(),
+            true,
             None,
             None,
             SessionAuthKind::TempPassword,
@@ -10401,6 +10522,7 @@ mod tests {
             true,
             Permissions::default(),
             "cg-10".to_string(),
+            true,
             None,
             None,
             SessionAuthKind::TempPassword,
@@ -10473,6 +10595,7 @@ mod tests {
             is_control: true,
             is_locked: true,
             defer_virtual_on_lock: false,
+            wants_virtual_display: true,
             transferred_vd_id: Some("cg-10"),
             displays: &displays,
             vp_phys: (1179, 2556, 3.0),
@@ -10483,6 +10606,7 @@ mod tests {
             is_control: true,
             is_locked: false,
             defer_virtual_on_lock: false,
+            wants_virtual_display: true,
             transferred_vd_id: None,
             displays: &displays,
             vp_phys: (1179, 2556, 3.0),
@@ -10502,6 +10626,7 @@ mod tests {
             active_is_virtual: AtomicBool::new(false),
             last_announced_displays: Mutex::new(displays.clone()),
             user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(true),
             snug_switched: AtomicBool::new(false),
             last_snug_companion: AtomicBool::new(true),
             session_started_at: started_long_ago,
@@ -10669,6 +10794,7 @@ mod tests {
             active_is_virtual: AtomicBool::new(true),
             last_announced_displays: Mutex::new(displays),
             user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(true),
             snug_switched: AtomicBool::new(true),
             last_snug_companion: AtomicBool::new(true),
             session_started_at: Instant::now(),
@@ -10811,6 +10937,7 @@ mod tests {
             is_control: true,
             is_locked: true,
             defer_virtual_on_lock: true,
+            wants_virtual_display: true,
             transferred_vd_id: Some("vdd-1"),
             displays: &displays,
             vp_phys: (1179, 2556, 3.0),
@@ -10826,6 +10953,7 @@ mod tests {
             active_is_virtual: AtomicBool::new(true),
             last_announced_displays: Mutex::new(displays),
             user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(true),
             snug_switched: AtomicBool::new(false),
             last_snug_companion: AtomicBool::new(false),
             session_started_at: Instant::now(),
@@ -11021,6 +11149,7 @@ mod tests {
             true,
             Permissions::default(),
             "primary".to_string(),
+            false,
             None,
             None,
             SessionAuthKind::UnattendedCredential,
@@ -11040,6 +11169,7 @@ mod tests {
             active_is_virtual: AtomicBool::new(false),
             last_announced_displays: Mutex::new(state.cached_displays()),
             user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(false),
             snug_switched: AtomicBool::new(false),
             last_snug_companion: AtomicBool::new(false),
             session_started_at: Instant::now(),
@@ -11158,5 +11288,176 @@ mod tests {
         // Synthetic fake-capture (no hardware encoder): Auto stays on Tiled, explicit H264 works.
         assert!(!should_prefer_h264(true, CodecPreference::Auto, false));
         assert!(should_prefer_h264(true, CodecPreference::H264, false));
+    }
+
+    #[test]
+    fn opt_in_snug_selection_and_reconcile_prefer_physical_for_desktop_and_fallback_when_headless() {
+        // 1. Hello preference resolution: explicit flag wins; legacy None defaults to mobile-only.
+        assert!(resolve_initial_wants_virtual_display(
+            SessionMode::Control,
+            Platform::Macos,
+            Some(true),
+        ));
+        assert!(!resolve_initial_wants_virtual_display(
+            SessionMode::Control,
+            Platform::Ios,
+            Some(false),
+        ));
+        assert!(resolve_initial_wants_virtual_display(
+            SessionMode::Control,
+            Platform::Ios,
+            None,
+        ));
+        assert!(resolve_initial_wants_virtual_display(
+            SessionMode::Control,
+            Platform::Android,
+            None,
+        ));
+        for desktop in [
+            Platform::Macos,
+            Platform::Windows,
+            Platform::Linux,
+            Platform::Web,
+        ] {
+            assert!(
+                !resolve_initial_wants_virtual_display(SessionMode::Control, desktop, None),
+                "legacy {desktop:?} without preferVirtualDisplay must default to physical display"
+            );
+        }
+        assert!(!resolve_initial_wants_virtual_display(
+            SessionMode::View,
+            Platform::Ios,
+            Some(true),
+        ));
+        assert!(!resolve_initial_wants_virtual_display(
+            SessionMode::File,
+            Platform::Ios,
+            Some(true),
+        ));
+
+        let physical_primary = DisplayInfo {
+            id: "cg-1".to_string(),
+            name: "Built-in Display".to_string(),
+            x: 0,
+            y: 0,
+            width: 3024,
+            height: 1964,
+            scale_factor: 2.0,
+            primary: true,
+            is_virtual: Some(false),
+            preset: None,
+        };
+        let snug_tablet = DisplayInfo {
+            id: "cg-41".to_string(),
+            name: "Snug Tablet".to_string(),
+            x: 1512,
+            y: 0,
+            width: 2360,
+            height: 1640,
+            scale_factor: 2.0,
+            primary: false,
+            is_virtual: Some(true),
+            preset: Some(VirtualDisplayPreset::Tablet),
+        };
+        let mixed = vec![snug_tablet.clone(), physical_primary.clone()];
+
+        // 2. Desktop (!wants_virtual_display) picks physical display even when Snug is listed first.
+        let desktop_init = select_initial_display_id(&InitialDisplaySelectInput {
+            is_control: true,
+            is_locked: false,
+            defer_virtual_on_lock: false,
+            wants_virtual_display: false,
+            transferred_vd_id: None,
+            displays: &mixed,
+            vp_phys: (2560, 1440, 2.0),
+        });
+        assert_eq!(desktop_init, "cg-1");
+
+        // 3. Mobile / explicit virtual display (wants_virtual_display == true) picks Snug display.
+        let mobile_init = select_initial_display_id(&InitialDisplaySelectInput {
+            is_control: true,
+            is_locked: false,
+            defer_virtual_on_lock: false,
+            wants_virtual_display: true,
+            transferred_vd_id: None,
+            displays: &mixed,
+            vp_phys: (2360, 1640, 2.0),
+        });
+        assert_eq!(mobile_init, "cg-41");
+
+        // 4. Clamshell/headless host with zero physical displays falls back gracefully to virtual display.
+        let virtual_only = vec![snug_tablet.clone()];
+        let headless_init = select_initial_display_id(&InitialDisplaySelectInput {
+            is_control: true,
+            is_locked: false,
+            defer_virtual_on_lock: false,
+            wants_virtual_display: false,
+            transferred_vd_id: None,
+            displays: &virtual_only,
+            vp_phys: (2560, 1440, 2.0),
+        });
+        assert_eq!(headless_init, "cg-41");
+
+        // 5. Reconcile & poll must never auto-switch to Snug when wants_virtual_display == false.
+        let vp = ClientViewport {
+            width: 1440,
+            height: 900,
+            scale_factor: 2.0,
+        };
+        assert_eq!(
+            resolve_snug_reconcile_target(&SnugReconcileContext {
+                displays: &mixed,
+                current_active: "cg-1",
+                can_control: true,
+                user_selected: false,
+                wants_virtual_display: false,
+                snug_switched: false,
+                allow_initial_attach: true,
+                viewport: Some(&vp),
+                defer_unsettled_snug: false,
+            }),
+            None
+        );
+        let poll_desktop = resolve_poll_display_reconcile(&PollDisplayReconcileInput {
+            displays: &mixed,
+            current_active: "cg-1",
+            can_control: true,
+            user_selected: false,
+            wants_virtual_display: false,
+            snug_switched: false,
+            locked_now: false,
+            defer_virtual_on_lock: false,
+            privacy_curtain_active: false,
+            snug_now: true,
+            session_virtual_display_id: None,
+            session_elapsed: Duration::from_secs(1),
+            unlocked_attach_until: None,
+            now: Instant::now(),
+            fake_capture: true,
+            viewport: Some(&vp),
+        });
+        assert_eq!(poll_desktop.next_active, "cg-1");
+        assert!(!poll_desktop.auto_switched_to_snug);
+
+        // If the active display vanishes on a physical-preferring session, prefer remaining physical display.
+        let poll_vanished = resolve_poll_display_reconcile(&PollDisplayReconcileInput {
+            displays: &mixed,
+            current_active: "cg-gone",
+            can_control: true,
+            user_selected: false,
+            wants_virtual_display: false,
+            snug_switched: false,
+            locked_now: false,
+            defer_virtual_on_lock: false,
+            privacy_curtain_active: false,
+            snug_now: true,
+            session_virtual_display_id: None,
+            session_elapsed: Duration::from_secs(1),
+            unlocked_attach_until: None,
+            now: Instant::now(),
+            fake_capture: true,
+            viewport: Some(&vp),
+        });
+        assert_eq!(poll_vanished.next_active, "cg-1");
     }
 }

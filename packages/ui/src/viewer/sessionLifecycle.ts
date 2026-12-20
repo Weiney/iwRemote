@@ -120,6 +120,8 @@ export function buildControllerPeerOptions(input: BuildAttemptPeerInput): Contro
 
   const isMobileOrCoarseWeb =
     adapter.kind === "mobile" || (adapter.kind === "web" && isCoarseTouchWebDevice());
+  const preferVirtualDisplay =
+    params.mode === "control" && params.virtualDisplay !== undefined;
   const opts: ControllerPeerOptions & { initialViewport?: ViewportSnapshot } = {
     sessionId,
     target: {
@@ -140,6 +142,7 @@ export function buildControllerPeerOptions(input: BuildAttemptPeerInput): Contro
     ...(params.mode === "control" && isMobileOrCoarseWeb ? { enableTextFocus: true } : {}),
     ...(outputScalePermille !== undefined && outputScalePermille !== 1000 ? { outputScalePermille } : {}),
     ...(initialViewport ? { initialViewport } : {}),
+    preferVirtualDisplay,
   };
   return opts;
 }

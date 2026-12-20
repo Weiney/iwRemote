@@ -206,12 +206,14 @@ fn wire_json_messages_and_binary_headers_round_trip() {
         },
         mode: SessionMode::Control,
         viewport: None,
+        prefer_virtual_display: None,
     };
     let ctl_json = serde_json::to_value(&ctl_hello).unwrap();
     assert_eq!(ctl_json["t"], "ctl-hello");
     assert_eq!(ctl_json["proto"], 3);
     assert!(ctl_json.get("ephemeralPk").is_some());
     assert!(ctl_json.get("viewport").is_none());
+    assert!(ctl_json.get("preferVirtualDisplay").is_none());
     let ctl_parsed: CtlHello = serde_json::from_value(ctl_json).unwrap();
     assert_eq!(ctl_parsed, ctl_hello);
 
@@ -221,15 +223,28 @@ fn wire_json_messages_and_binary_headers_round_trip() {
             height: 852,
             scale_factor: 3.0,
         }),
+        prefer_virtual_display: Some(false),
         ..ctl_hello.clone()
     };
     let ctl_vp_json = serde_json::to_value(&ctl_hello_vp).unwrap();
     assert_eq!(ctl_vp_json["viewport"]["width"], 393);
     assert_eq!(ctl_vp_json["viewport"]["height"], 852);
     assert_eq!(ctl_vp_json["viewport"]["scaleFactor"], 3.0);
+    assert_eq!(ctl_vp_json["preferVirtualDisplay"], false);
     assert_eq!(
         serde_json::from_value::<CtlHello>(ctl_vp_json).unwrap(),
         ctl_hello_vp
+    );
+
+    let ctl_hello_vd_true = CtlHello {
+        prefer_virtual_display: Some(true),
+        ..ctl_hello.clone()
+    };
+    let ctl_vd_true_json = serde_json::to_value(&ctl_hello_vd_true).unwrap();
+    assert_eq!(ctl_vd_true_json["preferVirtualDisplay"], true);
+    assert_eq!(
+        serde_json::from_value::<CtlHello>(ctl_vd_true_json).unwrap(),
+        ctl_hello_vd_true
     );
 
     // Wrong tag must fail CtlHello deserialization

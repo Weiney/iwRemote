@@ -427,6 +427,16 @@ describe("parseInputEvent, parseCtlHello, parseHostHello, parseControlMsg", () =
         viewport: { width: 393, height: 852, scaleFactor: Number.POSITIVE_INFINITY },
       }),
     ).toBeNull();
+    expect(parseCtlHello({ ...baseCtlHello, preferVirtualDisplay: true })).toEqual({
+      ...baseCtlHello,
+      preferVirtualDisplay: true,
+    });
+    expect(parseCtlHello({ ...baseCtlHello, preferVirtualDisplay: false })).toEqual({
+      ...baseCtlHello,
+      preferVirtualDisplay: false,
+    });
+    expect(parseCtlHello({ ...baseCtlHello, preferVirtualDisplay: "auto" })).toBeNull();
+    expect(parseCtlHello({ ...baseCtlHello, preferVirtualDisplay: null })).toBeNull();
 
     expect(
       parseHostHello({

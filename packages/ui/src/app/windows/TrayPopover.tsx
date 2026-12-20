@@ -297,7 +297,6 @@ export function TrayPopover() {
           ...(fingerprint ? { fingerprint } : {}),
           ...(canUseTempPassword ? { password: tempPassword } : {}),
           mode: "control",
-          virtualDisplay: "auto",
         },
         "iwr",
       );

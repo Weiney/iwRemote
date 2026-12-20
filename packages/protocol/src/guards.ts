@@ -214,6 +214,10 @@ export function parseCtlHello(v: unknown): CtlHello | null {
       scaleFactor: v.viewport.scaleFactor,
     };
   }
+  if (v.preferVirtualDisplay !== undefined) {
+    if (!isBool(v.preferVirtualDisplay)) return null;
+    hello.preferVirtualDisplay = v.preferVirtualDisplay;
+  }
   return hello;
 }
 

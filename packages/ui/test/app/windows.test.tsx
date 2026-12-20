@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ActiveHostSession } from "@iwr/protocol";
+import { parseConnectLink, type ActiveHostSession } from "@iwr/protocol";
 import { formatPeerHost } from "../../src/app/format";
 import { createMockAdapter, type MockAdapter } from "../../src/dev/mock-adapter";
 import { cleanupApp, renderApp } from "./helpers";
@@ -721,5 +721,21 @@ describe("macOS Shell titlebar controls", () => {
       });
     });
     expect(ultraBtn).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("TrayPopover share link omits hardcoded vd=auto so desktop recipients enter physical display", async () => {
+    const user = userEvent.setup();
+    const a = createMockAdapter();
+    await renderApp(a, "#/tray");
+
+    const popover = await screen.findByTestId("tray-popover");
+    await user.click(within(popover).getByRole("button", { name: "扫码直连" }));
+    await user.click(await within(popover).findByRole("button", { name: "复制邀请口令" }));
+
+    expect(a.mock.clipboard).not.toContain("vd=auto");
+    const parsed = parseConnectLink(a.mock.clipboard);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.addr).toBe("192.168.1.50:21120");
+    expect(parsed!.virtualDisplay).toBeUndefined();
   });
 });

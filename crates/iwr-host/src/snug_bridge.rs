@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -984,6 +984,7 @@ pub struct SnugObservationWriter {
     write_lock: Mutex<()>,
     manage_power_assertion: bool,
     power_assertions: Mutex<PowerAssertionGuard>,
+    last_snug_assertion_wanted: AtomicBool,
 }
 
 impl SnugObservationWriter {
@@ -993,6 +994,7 @@ impl SnugObservationWriter {
             write_lock: Mutex::new(()),
             manage_power_assertion: false,
             power_assertions: Mutex::new(PowerAssertionGuard::default()),
+            last_snug_assertion_wanted: AtomicBool::new(false),
         }
     }
 
@@ -1023,6 +1025,7 @@ impl SnugObservationWriter {
             write_lock: Mutex::new(()),
             manage_power_assertion,
             power_assertions: Mutex::new(PowerAssertionGuard::default()),
+            last_snug_assertion_wanted: AtomicBool::new(false),
         };
         if writer.target_path.as_ref().is_some_and(|p| p.exists()) {
             let _ = writer.write_cleared();
@@ -1041,21 +1044,28 @@ impl SnugObservationWriter {
         self.target_path.as_deref()
     }
 
+    pub fn last_snug_assertion_wanted(&self) -> bool {
+        self.last_snug_assertion_wanted.load(Ordering::Acquire)
+    }
+
     fn sync_power_assertions(
         &self,
         has_active_desktop_session: bool,
-        snug_installed_hint: Option<bool>,
+        allow_snug_trigger: Option<bool>,
     ) {
+        let hold_snug_assertion = if has_active_desktop_session {
+            allow_snug_trigger
+                .unwrap_or_else(|| self.manage_power_assertion && is_snug_installed())
+        } else {
+            false
+        };
+        self.last_snug_assertion_wanted
+            .store(hold_snug_assertion, Ordering::Release);
         if !self.manage_power_assertion {
             return;
         }
         #[cfg(target_os = "macos")]
         {
-            let snug_installed = if has_active_desktop_session {
-                snug_installed_hint.unwrap_or_else(is_snug_installed)
-            } else {
-                false
-            };
             let mut guard = self
                 .power_assertions
                 .lock()
@@ -1066,7 +1076,7 @@ impl SnugObservationWriter {
                         "iwRemote active remote session",
                     );
                 }
-                if snug_installed {
+                if hold_snug_assertion {
                     if guard.crossdesk_snug_id.is_none() {
                         guard.crossdesk_snug_id = macos_power::create_display_sleep_assertion(
                             "CrossDesk is sharing the desktop",
@@ -1088,7 +1098,7 @@ impl SnugObservationWriter {
         {
             let _ = (
                 has_active_desktop_session,
-                snug_installed_hint,
+                hold_snug_assertion,
                 &self.power_assertions,
             );
         }
@@ -1107,8 +1117,11 @@ impl SnugObservationWriter {
             return Ok(false);
         };
         let has_desktop = snapshot_has_desktop_session(snapshot);
-        let precomputed_snug = if self.manage_power_assertion && has_desktop {
-            Some(snug_installed_hint.unwrap_or_else(is_snug_installed))
+        let precomputed_snug = if has_desktop {
+            Some(
+                snug_installed_hint
+                    .unwrap_or_else(|| self.manage_power_assertion && is_snug_installed()),
+            )
         } else {
             Some(false)
         };

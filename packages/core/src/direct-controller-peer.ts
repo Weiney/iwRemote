@@ -1755,9 +1755,7 @@ export class DirectControllerPeer
     }, Math.max(helloTimeoutMs, 5_000));
 
     const initialViewport = normalizeInitialViewport(this.opts.initialViewport);
-    const ctlHello: CtlHello & {
-      viewport?: { width: number; height: number; scaleFactor: number };
-    } = {
+    const ctlHello: CtlHello = {
       t: "ctl-hello",
       proto: PROTOCOL_VERSION,
       ephemeralPk: toBase64(this.ctlEphPk),
@@ -1765,6 +1763,9 @@ export class DirectControllerPeer
       client: this.opts.client,
       mode: this.opts.mode,
       ...(initialViewport ? { viewport: initialViewport } : {}),
+      ...(typeof this.opts.preferVirtualDisplay === "boolean"
+        ? { preferVirtualDisplay: this.opts.preferVirtualDisplay }
+        : {}),
     };
     try {
       ws.send(JSON.stringify(ctlHello));

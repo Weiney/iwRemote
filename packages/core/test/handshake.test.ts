@@ -468,6 +468,36 @@ describe("DirectControllerPeer handshake & fingerprint pinning", () => {
     peerInvalidVp.start();
     await waitFor(() => peerInvalidVp.state === "connected");
     expect("viewport" in (host.receivedCtlHellos[3] ?? {})).toBe(false);
+    expect("preferVirtualDisplay" in (host.receivedCtlHellos[3] ?? {})).toBe(false);
+
+    // 4. Explicit preferVirtualDisplay boolean is forwarded in ctl-hello
+    const peerVdFalse = createControllerPeer({
+      target: { addr: host.addr, expectedFingerprint: host.identity.fingerprint },
+      client: { id: "0123456789abcdef", name: "Desktop", platform: "macos" },
+      mode: "control",
+      password: TEST_PASSWORD,
+      preferVirtualDisplay: false,
+      WebSocketImpl: host.WebSocketImpl,
+    });
+    cleanups.push(() => peerVdFalse.close());
+    peerVdFalse.start();
+    await waitFor(() => peerVdFalse.state === "connected");
+    expect(host.receivedCtlHellos[4]?.preferVirtualDisplay).toBe(false);
+    peerVdFalse.close();
+
+    const peerVdTrue = createControllerPeer({
+      target: { addr: host.addr, expectedFingerprint: host.identity.fingerprint },
+      client: { id: "0123456789abcdef", name: "Phone", platform: "ios" },
+      mode: "control",
+      password: TEST_PASSWORD,
+      preferVirtualDisplay: true,
+      WebSocketImpl: host.WebSocketImpl,
+    });
+    cleanups.push(() => peerVdTrue.close());
+    peerVdTrue.start();
+    await waitFor(() => peerVdTrue.state === "connected");
+    expect(host.receivedCtlHellos[5]?.preferVirtualDisplay).toBe(true);
+    peerVdTrue.close();
   });
 
   it("closes with timeout if submitPassword or auth-resume receives no auth-result", async () => {

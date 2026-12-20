@@ -149,6 +149,45 @@ impl EncryptedTestClient {
         client_id: &str,
         viewport: Option<ClientViewportInfo>,
     ) -> Self {
+        Self::connect_url_and_hello_with_client(
+            url,
+            mode,
+            HelloClientInfo {
+                id: client_id.to_string(),
+                name: "Test-iPhone".to_string(),
+                platform: Platform::Ios,
+            },
+            viewport,
+            None,
+        )
+        .await
+    }
+
+    async fn connect_and_hello_custom(
+        port: u16,
+        mode: SessionMode,
+        client: HelloClientInfo,
+        viewport: Option<ClientViewportInfo>,
+        prefer_virtual_display: Option<bool>,
+    ) -> Self {
+        let url = format!("ws://127.0.0.1:{port}/iwr-direct");
+        Self::connect_url_and_hello_with_client(
+            &url,
+            mode,
+            client,
+            viewport,
+            prefer_virtual_display,
+        )
+        .await
+    }
+
+    async fn connect_url_and_hello_with_client(
+        url: &str,
+        mode: SessionMode,
+        client: HelloClientInfo,
+        viewport: Option<ClientViewportInfo>,
+        prefer_virtual_display: Option<bool>,
+    ) -> Self {
         let (mut ws, _) = connect_async(url).await.expect("connect WS");
 
         let (ctl_sk, ctl_pk) = x25519_keypair();
@@ -158,13 +197,10 @@ impl EncryptedTestClient {
             proto: PROTOCOL_VERSION,
             ephemeral_pk: encode_base64(&ctl_pk),
             nonce: encode_base64(&ctl_nonce),
-            client: HelloClientInfo {
-                id: client_id.to_string(),
-                name: "Test-iPhone".to_string(),
-                platform: Platform::Ios,
-            },
+            client,
             mode,
             viewport,
+            prefer_virtual_display,
         };
         ws.send(Message::Text(
             serde_json::to_string(&ctl_hello).expect("serialize ctl-hello"),
@@ -8315,6 +8351,235 @@ async fn encrypted_pen_input_respects_control_permission_and_releases_active_str
     assert_eq!(pen_ops[3].x, pen_ops[2].x);
     assert_eq!(pen_ops[3].y, pen_ops[2].y);
     assert!(pen_ops[3].barrel, "synthesized PenPhase::Up must preserve latched barrel button");
+
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn test_desktop_connect_defaults_to_physical_suppresses_snug_assertion_and_supports_opt_in_toggle() {
+    let dir = TempTestDir::new("t-desktop-physical-optin");
+    let snug_state_path = dir.path.join("snug-observation.json");
+    let mut cfg = make_test_config(&dir);
+    cfg.fake_vdd = false;
+    cfg.temp_password_policy = TempPasswordPolicy::Manual;
+    cfg.snug_state_path = Some(snug_state_path.clone());
+    cfg.fake_snug_companion = true;
+
+    let runtime = HostRuntime::start(cfg).expect("start runtime");
+    // Pre-existing Snug virtual display on the host.
+    runtime
+        .capture_backend()
+        .upsert_virtual_display(DisplayInfo {
+            id: "cg-41".to_string(),
+            name: "Snug Tablet".to_string(),
+            x: 1280,
+            y: 0,
+            width: 2360,
+            height: 1640,
+            scale_factor: 2.0,
+            primary: false,
+            is_virtual: Some(true),
+            preset: Some(VirtualDisplayPreset::Tablet),
+        });
+
+    let port = runtime.bound_port();
+    let pw = runtime.get_passwords().temp;
+
+    // 1. Desktop macOS controller with explicit preferVirtualDisplay=false lands on physical display
+    //    and suppresses the Snug power assertion.
+    let mut desktop = EncryptedTestClient::connect_and_hello_custom(
+        port,
+        SessionMode::Control,
+        HelloClientInfo {
+            id: "desktop-mac-0001".to_string(),
+            name: "Test-Desktop".to_string(),
+            platform: Platform::Macos,
+        },
+        Some(ClientViewportInfo {
+            width: 1440,
+            height: 900,
+            scale_factor: 2.0,
+        }),
+        Some(false),
+    )
+    .await;
+
+    match desktop.auth_with_password(&pw).await {
+        DirectControlMsg::AuthResult {
+            ok: true,
+            host_info: Some(info),
+            ..
+        } => {
+            assert_eq!(
+                info.active_display_id, "synthetic-0",
+                "desktop controller with preferVirtualDisplay=false must start on physical display"
+            );
+        }
+        other => panic!("expected AuthResult ok=true, got {other:?}"),
+    }
+    assert!(
+        !runtime.snug_power_assertion_wanted(),
+        "desktop physical-screen session must NOT trigger Snug power assertion"
+    );
+
+    // Sending ClientViewport and letting the 500ms display poll run must NOT auto-switch to Snug.
+    desktop
+        .send_control(&DirectControlMsg::ClientViewport {
+            width: 1680,
+            height: 1050,
+            scale_factor: 2.0,
+        })
+        .await;
+    let stay_deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+    while tokio::time::Instant::now() < stay_deadline {
+        if let Some((CHAN_CONTROL, body)) = desktop.recv_decrypted(Duration::from_millis(120)).await {
+            if let Ok(DirectControlMsg::DisplayChanged {
+                active_display_id, ..
+            }) = decode_json_slice::<DirectControlMsg>(&body)
+            {
+                panic!(
+                    "desktop physical session unexpectedly auto-switched to display {active_display_id}"
+                );
+            }
+        }
+    }
+    assert!(!runtime.snug_power_assertion_wanted());
+
+    // 2. Explicit VirtualDisplayAction::Ensure mid-session activates Snug and enables Snug assertion.
+    desktop
+        .send_control(&DirectControlMsg::VirtualDisplay {
+            action: VirtualDisplayAction::Ensure,
+            width: Some(2560),
+            height: Some(1440),
+            scale_factor: Some(2.0),
+            preset: Some(VirtualDisplayPreset::Auto),
+            clarity: None,
+        })
+        .await;
+    let mut switched_to_snug = false;
+    let ensure_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < ensure_deadline && !switched_to_snug {
+        if let Some((CHAN_CONTROL, body)) = desktop.recv_decrypted(Duration::from_millis(200)).await {
+            if let Ok(DirectControlMsg::DisplayChanged {
+                active_display_id, ..
+            }) = decode_json_slice::<DirectControlMsg>(&body)
+            {
+                if active_display_id == "cg-41" {
+                    switched_to_snug = true;
+                }
+            }
+        }
+    }
+    assert!(
+        switched_to_snug,
+        "explicit VirtualDisplayAction::Ensure from desktop must switch to Snug display"
+    );
+    assert!(
+        runtime.snug_power_assertion_wanted(),
+        "Snug power assertion must activate after explicit VirtualDisplayAction::Ensure"
+    );
+
+    // 3. Toggling back to physical via SelectDisplay returns to synthetic-0 and clears Snug assertion.
+    desktop
+        .send_control(&DirectControlMsg::SelectDisplay {
+            display_id: "synthetic-0".to_string(),
+        })
+        .await;
+    let mut switched_back_physical = false;
+    let back_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < back_deadline && !switched_back_physical {
+        if let Some((CHAN_CONTROL, body)) = desktop.recv_decrypted(Duration::from_millis(200)).await {
+            if let Ok(DirectControlMsg::DisplayChanged {
+                active_display_id, ..
+            }) = decode_json_slice::<DirectControlMsg>(&body)
+            {
+                if active_display_id == "synthetic-0" {
+                    switched_back_physical = true;
+                }
+            }
+        }
+    }
+    assert!(switched_back_physical);
+    assert!(
+        !runtime.snug_power_assertion_wanted(),
+        "returning to physical display must clear Snug power assertion"
+    );
+
+    let _ = desktop.ws.close(None).await;
+
+    // 4. Legacy desktop client (preferVirtualDisplay omitted / None) also stays on physical display.
+    for (idx, plat) in [Platform::Macos, Platform::Windows, Platform::Linux]
+        .into_iter()
+        .enumerate()
+    {
+        let mut legacy = EncryptedTestClient::connect_and_hello_custom(
+            port,
+            SessionMode::Control,
+            HelloClientInfo {
+                id: format!("legacy-desktop-{idx:04}"),
+                name: "Legacy-Desktop".to_string(),
+                platform: plat,
+            },
+            Some(ClientViewportInfo {
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+            }),
+            None,
+        )
+        .await;
+        match legacy.auth_with_password(&pw).await {
+            DirectControlMsg::AuthResult {
+                ok: true,
+                host_info: Some(info),
+                ..
+            } => {
+                assert_eq!(
+                    info.active_display_id, "synthetic-0",
+                    "legacy {plat:?} desktop client without preferVirtualDisplay must land on physical display"
+                );
+            }
+            other => panic!("expected AuthResult ok=true for {plat:?}, got {other:?}"),
+        }
+        assert!(!runtime.snug_power_assertion_wanted());
+        let _ = legacy.ws.close(None).await;
+    }
+
+    // 5. Mobile client with explicit preferVirtualDisplay=true still lands on Snug & enables assertion.
+    let mut mobile = EncryptedTestClient::connect_and_hello_custom(
+        port,
+        SessionMode::Control,
+        HelloClientInfo {
+            id: "mobile-ios-0001".to_string(),
+            name: "Test-iPad".to_string(),
+            platform: Platform::Ios,
+        },
+        Some(ClientViewportInfo {
+            width: 1180,
+            height: 820,
+            scale_factor: 2.0,
+        }),
+        Some(true),
+    )
+    .await;
+    match mobile.auth_with_password(&pw).await {
+        DirectControlMsg::AuthResult {
+            ok: true,
+            host_info: Some(info),
+            ..
+        } => {
+            assert_eq!(
+                info.active_display_id, "cg-41",
+                "mobile client with preferVirtualDisplay=true must land on Snug display"
+            );
+        }
+        other => panic!("expected AuthResult ok=true for mobile, got {other:?}"),
+    }
+    assert!(
+        runtime.snug_power_assertion_wanted(),
+        "mobile session with preferVirtualDisplay=true must enable Snug power assertion"
+    );
+    let _ = mobile.ws.close(None).await;
 
     runtime.shutdown();
 }
