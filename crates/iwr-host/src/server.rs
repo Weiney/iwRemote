@@ -9,8 +9,8 @@ use futures_util::{SinkExt, StreamExt};
 use iwr_capture::{
     compute_frame_hash64, create_capture_backend, encode_jpeg_frame_with_hash, encode_lossless_png,
     encode_png_frame_with_hash, jpeg_quality_for_settings, streaming_jpeg_quality,
-    target_fps_for_settings, CaptureBackend, CaptureFrameStatus, RawRgbaFrame, RemoteCursorShape,
-    TiledStreamEncoder,
+    target_fps_for_settings, CaptureBackend, CaptureFrameStatus, NativeCaptureOutcome,
+    NativePixelFrame, RawRgbaFrame, RemoteCursorShape, TiledStreamEncoder,
 };
 use iwr_input::{
     create_input_backend, DisplayBounds, FakeInputBackend, InputBackend, RecordedInputOp,
@@ -7493,6 +7493,29 @@ async fn run_display_poll_tick(
     }
 }
 
+/// Returns true when the video loop should prefer H.264 over Tiled JPEG/PNG.
+///
+/// `CodecPreference::Auto` automatically enables H.264 whenever the controller
+/// advertises WebCodecs H.264 capability and the host is running real capture
+/// (probing the native hardware H.264 encoder and gracefully falling back to
+/// `VIDEO_CODEC_TILED` if hardware init is unavailable). Synthetic `--fake-capture`
+/// sessions only use the uncompressed `I_PCM` test encoder when `CodecPreference::H264`
+/// is explicitly requested.
+pub(crate) const fn should_prefer_h264(
+    client_supports_h264: bool,
+    codec: CodecPreference,
+    allow_auto_hardware_h264: bool,
+) -> bool {
+    if !client_supports_h264 {
+        return false;
+    }
+    match codec {
+        CodecPreference::H264 => true,
+        CodecPreference::Auto => allow_auto_hardware_h264,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_video_loop(
     video_state: Arc<SessionVideoState>,
@@ -7621,6 +7644,7 @@ async fn run_video_loop(
 
     struct CapturedFrameJob {
         raw_frame: Option<RawRgbaFrame>,
+        native_frame: Option<NativePixelFrame>,
         display_id: String,
         quality: QualitySettings,
         force: bool,
@@ -7639,6 +7663,7 @@ async fn run_video_loop(
     let _ = free_tx.send(RawRgbaFrame::default()).await;
     let (job_tx, mut job_rx) = mpsc::channel::<CapturedFrameJob>(1);
     let (loop_stop_tx, loop_stop_rx) = watch::channel(false);
+    let h264_hw_unavailable = Arc::new(AtomicBool::new(false));
 
     let video_state_poll = video_state.clone();
     let state_poll = state.clone();
@@ -7755,6 +7780,7 @@ async fn run_video_loop(
     let mut shutdown_rx_cap = state.subscribe_shutdown();
     let free_tx_cap = free_tx.clone();
     let loop_stop_tx_cap = loop_stop_tx.clone();
+    let h264_hw_unavailable_cap = Arc::clone(&h264_hw_unavailable);
 
     let capture_producer = async move {
         let mut consec_secure_errors: u32 = 0;
@@ -7932,40 +7958,85 @@ async fn run_video_loop(
             let st_for_cap = state_cap.clone();
             let disp_for_cap = display_id.clone();
             let mut cap_seq = last_capture_seq;
+            let prefer_native = !state_cap.fake_capture
+                && should_prefer_h264(use_h264, quality.codec, true)
+                && !h264_hw_unavailable_cap.load(Ordering::Acquire);
             let cap_res = tokio::task::spawn_blocking(move || {
-                let (mut res, captured_active) = match st_for_cap.capture.capture_rgba_if_changed_scaled(
-                    &disp_for_cap,
-                    include_cursor,
-                    scale_permille,
-                    &mut cap_seq,
-                    &mut raw_frame,
-                ) {
-                    Ok(status) => (Ok(status), true),
-                    Err(err) => {
-                        cap_seq = 0;
-                        if disp_for_cap != "primary" {
-                            let fresh = st_for_cap.refresh_displays_blocking();
-                            let gone = !fresh.iter().any(|d| d.id == disp_for_cap);
-                            if gone && !st_for_cap.privacy_curtain().is_active() {
-                                (
-                                    st_for_cap.capture.capture_rgba_if_changed_scaled(
-                                        "primary",
-                                        include_cursor,
-                                        scale_permille,
-                                        &mut cap_seq,
-                                        &mut raw_frame,
-                                    ),
-                                    false,
-                                )
+                let mut native_out: Option<NativePixelFrame> = None;
+                let mut handled_native = false;
+                let mut res: Result<CaptureFrameStatus, String> = Ok(CaptureFrameStatus::Unchanged);
+                let mut captured_active = false;
+
+                if prefer_native
+                    && st_for_cap
+                        .virtual_display
+                        .crop_for_display(&disp_for_cap)
+                        .is_none()
+                {
+                    match st_for_cap.capture.capture_native_if_changed_scaled(
+                        &disp_for_cap,
+                        include_cursor,
+                        scale_permille,
+                        &mut cap_seq,
+                    ) {
+                        Ok(NativeCaptureOutcome::Captured(nf)) => {
+                            native_out = Some(nf);
+                            res = Ok(CaptureFrameStatus::Captured);
+                            handled_native = true;
+                        }
+                        Ok(NativeCaptureOutcome::Unchanged) => {
+                            res = Ok(CaptureFrameStatus::Unchanged);
+                            handled_native = true;
+                        }
+                        Ok(NativeCaptureOutcome::Unsupported) => {}
+                        Err(err) => {
+                            cap_seq = 0;
+                            res = Err(err);
+                            handled_native = true;
+                        }
+                    }
+                }
+
+                if !handled_native {
+                    let (rgba_res, active) = match st_for_cap.capture.capture_rgba_if_changed_scaled(
+                        &disp_for_cap,
+                        include_cursor,
+                        scale_permille,
+                        &mut cap_seq,
+                        &mut raw_frame,
+                    ) {
+                        Ok(status) => (Ok(status), true),
+                        Err(err) => {
+                            cap_seq = 0;
+                            if disp_for_cap != "primary" {
+                                let fresh = st_for_cap.refresh_displays_blocking();
+                                let gone = !fresh.iter().any(|d| d.id == disp_for_cap);
+                                if gone && !st_for_cap.privacy_curtain().is_active() {
+                                    (
+                                        st_for_cap.capture.capture_rgba_if_changed_scaled(
+                                            "primary",
+                                            include_cursor,
+                                            scale_permille,
+                                            &mut cap_seq,
+                                            &mut raw_frame,
+                                        ),
+                                        false,
+                                    )
+                                } else {
+                                    (Err(err), false)
+                                }
                             } else {
                                 (Err(err), false)
                             }
-                        } else {
-                            (Err(err), false)
                         }
-                    }
-                };
-                if matches!(res, Ok(CaptureFrameStatus::Captured)) && captured_active {
+                    };
+                    res = rgba_res;
+                    captured_active = active;
+                }
+                if !handled_native
+                    && matches!(res, Ok(CaptureFrameStatus::Captured))
+                    && captured_active
+                {
                     if let Some(crop) = st_for_cap.virtual_display.crop_for_display(&disp_for_cap) {
                         let scaled_crop = if let Some(d) = st_for_cap
                             .cached_displays()
@@ -7992,29 +8063,38 @@ async fn run_video_loop(
                 } else {
                     None
                 };
-                (raw_frame, cap_seq, res, shape)
+                (raw_frame, native_out, cap_seq, res, shape)
             })
             .await;
 
-            let (raw_frame, shape) = match cap_res {
-                Ok((rf, cap_seq, Ok(CaptureFrameStatus::Captured), shape)) => {
-                    last_capture_seq = cap_seq;
-                    screen_perm_warned = false;
-                    video_state_cap
-                        .last_capture_err_ms
-                        .store(0, Ordering::Release);
-                    (Some(rf), shape)
-                }
-                Ok((rf, cap_seq, Ok(CaptureFrameStatus::Unchanged), shape)) => {
+            let (raw_frame, native_frame, shape) = match cap_res {
+                Ok((rf, Some(nf), cap_seq, Ok(CaptureFrameStatus::Captured), shape)) => {
                     last_capture_seq = cap_seq;
                     let _ = free_tx_cap.try_send(rf);
                     screen_perm_warned = false;
                     video_state_cap
                         .last_capture_err_ms
                         .store(0, Ordering::Release);
-                    (None, shape)
+                    (None, Some(nf), shape)
                 }
-                Ok((mut rf, _, Err(err), _)) => {
+                Ok((rf, None, cap_seq, Ok(CaptureFrameStatus::Captured), shape)) => {
+                    last_capture_seq = cap_seq;
+                    screen_perm_warned = false;
+                    video_state_cap
+                        .last_capture_err_ms
+                        .store(0, Ordering::Release);
+                    (Some(rf), None, shape)
+                }
+                Ok((rf, _, cap_seq, Ok(CaptureFrameStatus::Unchanged), shape)) => {
+                    last_capture_seq = cap_seq;
+                    let _ = free_tx_cap.try_send(rf);
+                    screen_perm_warned = false;
+                    video_state_cap
+                        .last_capture_err_ms
+                        .store(0, Ordering::Release);
+                    (None, None, shape)
+                }
+                Ok((mut rf, _, _, Err(err), _)) => {
                     last_capture_seq = 0;
                     if err == "macos_screen_permission_denied" {
                         let _ = free_tx_cap.try_send(rf);
@@ -8072,6 +8152,7 @@ async fn run_video_loop(
                             if let Err(tokio::sync::mpsc::error::TrySendError::Full(job)) = job_tx
                                 .try_send(CapturedFrameJob {
                                     raw_frame: Some(rf),
+                                    native_frame: None,
                                     display_id,
                                     quality,
                                     force: true,
@@ -8177,6 +8258,7 @@ async fn run_video_loop(
 
             let job = CapturedFrameJob {
                 raw_frame,
+                native_frame,
                 display_id,
                 quality,
                 force,
@@ -8208,11 +8290,13 @@ async fn run_video_loop(
     let mut shutdown_rx_enc = state.subscribe_shutdown();
     let free_tx_enc = free_tx;
     let loop_stop_tx_enc = loop_stop_tx;
+    let h264_hw_unavailable_enc = h264_hw_unavailable;
 
     let encode_consumer = async move {
         let mut tiled_encoder = Some(TiledStreamEncoder::new());
         let mut h264_driver = Some(H264SessionDriver::new(state.fake_capture));
         let mut prev_frame: Option<RawRgbaFrame> = None;
+        let mut prev_native: Option<NativePixelFrame> = None;
         let mut pending_unsent_frame = false;
         let mut last_hash64: Option<u64> = None;
         let mut last_dims: Option<(u32, u32)> = None;
@@ -8237,7 +8321,14 @@ async fn run_video_loop(
                 }
             };
 
-            let has_new_pixels = if let Some(new_rf) = job.raw_frame {
+            let has_new_pixels = if let Some(new_nf) = job.native_frame {
+                prev_native = Some(new_nf);
+                if let Some(old_rf) = prev_frame.take() {
+                    let _ = free_tx_enc.try_send(old_rf);
+                }
+                true
+            } else if let Some(new_rf) = job.raw_frame {
+                prev_native = None;
                 if let Some(old_rf) = prev_frame.replace(new_rf) {
                     let _ = free_tx_enc.try_send(old_rf);
                 }
@@ -8286,7 +8377,18 @@ async fn run_video_loop(
                 continue;
             }
 
-            let Some(rf_owned) = prev_frame.take() else {
+            let allow_settle_pass =
+                job.allow_lossless_settle && inflight_now <= (max_inflight / 2);
+
+            let wants_h264 =
+                should_prefer_h264(job.use_h264, job.quality.codec, !state.fake_capture);
+            let mut nf_for_encode = prev_native.take();
+            let mut rf_for_encode = prev_frame.take();
+            let Some(dims) = nf_for_encode
+                .as_ref()
+                .map(NativePixelFrame::dims)
+                .or_else(|| rf_for_encode.as_ref().map(|rf| (rf.width, rf.height)))
+            else {
                 if stats_enabled {
                     stats.maybe_flush(
                         &video_state_enc,
@@ -8297,12 +8399,6 @@ async fn run_video_loop(
                 }
                 continue;
             };
-            let dims = (rf_owned.width, rf_owned.height);
-            let allow_settle_pass =
-                job.allow_lossless_settle && inflight_now <= (max_inflight / 2);
-
-            let wants_h264 = job.use_h264 && job.quality.codec == CodecPreference::H264;
-            let mut rf_for_encode = Some(rf_owned);
             let mut h264_result = None;
             let mut h264_fell_back = false;
 
@@ -8311,6 +8407,7 @@ async fn run_video_loop(
                     .as_ref()
                     .is_some_and(H264SessionDriver::is_unavailable)
                 {
+                    h264_hw_unavailable_enc.store(true, Ordering::Release);
                     h264_fell_back = true;
                 } else {
                     if was_tiled {
@@ -8330,14 +8427,66 @@ async fn run_video_loop(
                         || last_dims != Some(dims);
                     let needs_full_encode =
                         has_new_pixels || pending_unsent_frame || force_keyframe;
-                    let can_settle_only = allow_settle_pass
+                    let can_settle_only = nf_for_encode.is_none()
+                        && allow_settle_pass
                         && h264_driver
                             .as_ref()
                             .is_some_and(H264SessionDriver::has_pending_lossless_settle);
 
                     if !needs_full_encode && !can_settle_only {
+                        prev_native = nf_for_encode.take();
                         prev_frame = rf_for_encode.take();
                         h264_result = Some((None, None, false, 0u64, 0usize));
+                    } else if nf_for_encode.is_some() {
+                        if let (Some(mut drv), Some(nf_in)) =
+                            (h264_driver.take(), nf_for_encode.take())
+                        {
+                            let req = H264StepRequest {
+                                quality: job.quality.clone(),
+                                abr_scale: job.abr_scale,
+                                abr_fps: job.abr_fps,
+                                force_keyframe,
+                                needs_full_encode,
+                                allow_lossless_settle: job.allow_lossless_settle,
+                                allow_settle_pass,
+                                use_tiled_settle: job.use_tiled,
+                                measure_time: stats_enabled,
+                            };
+                            let step_res = tokio::task::spawn_blocking(move || {
+                                let outcome = drv.encode_step_native(&nf_in, req, Instant::now());
+                                (drv, nf_in, outcome)
+                            })
+                            .await;
+
+                            let Ok((drv, nf_back, outcome)) = step_res else {
+                                h264_driver = Some(H264SessionDriver::new(state.fake_capture));
+                                continue;
+                            };
+                            if drv.is_unavailable() {
+                                h264_hw_unavailable_enc.store(true, Ordering::Release);
+                            }
+                            h264_driver = Some(drv);
+                            match outcome {
+                                H264StepOutcome::Encoded { frame, encode_us } => {
+                                    let h = frame.hash64;
+                                    prev_native = Some(nf_back);
+                                    pending_force_keyframe = false;
+                                    pending_unsent_frame = false;
+                                    h264_result = Some((Some(frame), Some(h), true, encode_us, 1));
+                                }
+                                H264StepOutcome::Idle => {
+                                    prev_native = Some(nf_back);
+                                    pending_force_keyframe = false;
+                                    pending_unsent_frame = false;
+                                    h264_result = Some((None, None, false, 0, 0));
+                                }
+                                H264StepOutcome::FallbackToTiled => {
+                                    nf_for_encode = Some(nf_back);
+                                    pending_force_keyframe = true;
+                                    h264_fell_back = true;
+                                }
+                            }
+                        }
                     } else if let (Some(mut drv), Some(rf_in)) =
                         (h264_driver.take(), rf_for_encode.take())
                     {
@@ -8362,6 +8511,9 @@ async fn run_video_loop(
                             h264_driver = Some(H264SessionDriver::new(state.fake_capture));
                             continue;
                         };
+                        if drv.is_unavailable() {
+                            h264_hw_unavailable_enc.store(true, Ordering::Release);
+                        }
                         h264_driver = Some(drv);
                         match outcome {
                             H264StepOutcome::Encoded { frame, encode_us } => {
@@ -8388,6 +8540,19 @@ async fn run_video_loop(
             } else if let Some(ref mut drv) = h264_driver {
                 if drv.deactivate() {
                     pending_force_keyframe = true;
+                }
+            }
+
+            if h264_result.is_none() && rf_for_encode.is_none() {
+                if let Some(nf_fallback) = nf_for_encode.take() {
+                    let mat_res = tokio::task::spawn_blocking(move || {
+                        let mut rf = RawRgbaFrame::default();
+                        nf_fallback.copy_to_rgba(&mut rf).map(|()| rf)
+                    })
+                    .await;
+                    if let Ok(Ok(rf)) = mat_res {
+                        rf_for_encode = Some(rf);
+                    }
                 }
             }
 
@@ -10977,5 +11142,21 @@ mod tests {
         );
 
         state.shutdown();
+    }
+
+    #[test]
+    fn should_prefer_h264_auto_enables_with_client_cap_and_respects_explicit_fallback() {
+        // Real hardware-capable capture: Auto automatically enables H.264 when client supports it.
+        assert!(should_prefer_h264(true, CodecPreference::Auto, true));
+        assert!(should_prefer_h264(true, CodecPreference::H264, true));
+        // Client without WebCodecs H.264 capability always falls back to Tiled.
+        assert!(!should_prefer_h264(false, CodecPreference::Auto, true));
+        assert!(!should_prefer_h264(false, CodecPreference::H264, true));
+        // Explicit Tiled (Jpeg/Png) always forces Tiled even when client supports H.264.
+        assert!(!should_prefer_h264(true, CodecPreference::Jpeg, true));
+        assert!(!should_prefer_h264(true, CodecPreference::Png, true));
+        // Synthetic fake-capture (no hardware encoder): Auto stays on Tiled, explicit H264 works.
+        assert!(!should_prefer_h264(true, CodecPreference::Auto, false));
+        assert!(should_prefer_h264(true, CodecPreference::H264, false));
     }
 }

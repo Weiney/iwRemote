@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use iwr_capture::{EncodedFrame, H264StreamEncoder, RawRgbaFrame};
+use iwr_capture::{EncodedFrame, H264StreamEncoder, NativePixelFrame, RawRgbaFrame};
 use iwr_protocol::QualitySettings;
 
 type EncoderFactory = fn(bool) -> Result<H264StreamEncoder, String>;
@@ -175,6 +175,79 @@ impl H264SessionDriver {
                 if !self.fake_capture {
                     eprintln!(
                         "[iwr-host] H.264 hardware encode error ({err}); falling back to VIDEO_CODEC_TILED"
+                    );
+                    self.encoder = None;
+                    self.hardware_failed = true;
+                    self.active = false;
+                    H264StepOutcome::FallbackToTiled
+                } else {
+                    self.active = true;
+                    H264StepOutcome::Idle
+                }
+            }
+        }
+    }
+
+    pub fn encode_step_native(
+        &mut self,
+        frame: &NativePixelFrame,
+        req: H264StepRequest,
+        now: Instant,
+    ) -> H264StepOutcome {
+        if self.hardware_failed {
+            self.active = false;
+            return H264StepOutcome::FallbackToTiled;
+        }
+        if self.encoder.is_none() {
+            match (self.factory)(self.fake_capture) {
+                Ok(enc) => self.encoder = Some(enc),
+                Err(err) => {
+                    eprintln!(
+                        "[iwr-host] H.264 encoder unavailable ({err}); falling back to VIDEO_CODEC_TILED"
+                    );
+                    self.hardware_failed = true;
+                    self.active = false;
+                    return H264StepOutcome::FallbackToTiled;
+                }
+            }
+        }
+
+        let force_keyframe = req.force_keyframe || !self.active;
+        let needs_full_encode = req.needs_full_encode || !self.active;
+        let Some(enc) = self.encoder.as_mut() else {
+            return H264StepOutcome::FallbackToTiled;
+        };
+
+        if !needs_full_encode {
+            self.active = true;
+            return H264StepOutcome::Idle;
+        }
+
+        let t0 = req.measure_time.then(Instant::now);
+        match enc.encode_next_native(
+            frame,
+            &req.quality,
+            req.abr_scale,
+            req.abr_fps,
+            force_keyframe,
+            req.allow_lossless_settle,
+            now,
+        ) {
+            Ok(Some(encoded)) => {
+                self.active = true;
+                H264StepOutcome::Encoded {
+                    frame: encoded,
+                    encode_us: elapsed_us(t0),
+                }
+            }
+            Ok(None) => {
+                self.active = true;
+                H264StepOutcome::Idle
+            }
+            Err(err) => {
+                if !self.fake_capture {
+                    eprintln!(
+                        "[iwr-host] H.264 native hardware encode error ({err}); falling back to VIDEO_CODEC_TILED"
                     );
                     self.encoder = None;
                     self.hardware_failed = true;

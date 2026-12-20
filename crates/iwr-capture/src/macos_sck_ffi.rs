@@ -10,8 +10,7 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_foundation::{NSArray, NSError, NSObject, NSString};
 
-use crate::bgra::copy_bgra_strided_to_rgba;
-use crate::RawRgbaFrame;
+use crate::MacosPixelBuffer;
 
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
@@ -23,23 +22,12 @@ extern "C" {
     fn CMSampleBufferGetImageBuffer(sbuf: *const c_void) -> *mut c_void;
 }
 
-#[link(name = "CoreVideo", kind = "framework")]
-extern "C" {
-    fn CVPixelBufferLockBaseAddress(pixel_buffer: *mut c_void, lock_flags: u64) -> i32;
-    fn CVPixelBufferUnlockBaseAddress(pixel_buffer: *mut c_void, unlock_flags: u64) -> i32;
-    fn CVPixelBufferGetWidth(pixel_buffer: *mut c_void) -> usize;
-    fn CVPixelBufferGetHeight(pixel_buffer: *mut c_void) -> usize;
-    fn CVPixelBufferGetBytesPerRow(pixel_buffer: *mut c_void) -> usize;
-    fn CVPixelBufferGetBaseAddress(pixel_buffer: *mut c_void) -> *mut c_void;
-}
-
 #[link(name = "System", kind = "framework")]
 extern "C" {
     fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
     fn dispatch_release(object: *mut c_void);
 }
 
-const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 const K_CV_PIXEL_FORMAT_BGRA: u32 = 0x4247_5241;
 pub(super) const SC_FRAME_STATUS_STOPPED: isize = 5;
 pub(super) const SC_INTERNAL_FRAME_STATUS_STOPPED: isize = 7;
@@ -180,7 +168,7 @@ unsafe impl Encode for RawCMTime {
 
 #[derive(Default)]
 pub(super) struct SckFrameState {
-    pub(super) frame: RawRgbaFrame,
+    pub(super) latest_pb: Option<MacosPixelBuffer>,
     pub(super) has_frame: bool,
     pub(super) frame_seq: u64,
     pub(super) stream_failed: bool,
@@ -203,21 +191,6 @@ impl SckFrameSlot {
     }
 }
 
-struct PixelBufferLockGuard(*mut c_void);
-impl PixelBufferLockGuard {
-    fn lock_readonly(pb: *mut c_void) -> Option<Self> {
-        // SAFETY: [Category 8 — FFI] `pb` is a valid non-null `CVPixelBufferRef`.
-        (unsafe { CVPixelBufferLockBaseAddress(pb, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) } == 0)
-            .then_some(Self(pb))
-    }
-}
-impl Drop for PixelBufferLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: [Category 8 — FFI] Unlocks the read-only lock acquired in `lock_readonly`.
-        let _ = unsafe { CVPixelBufferUnlockBaseAddress(self.0, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };
-    }
-}
-
 fn handle_screen_sample_buffer(slot: &SckFrameSlot, sample_buffer: *mut c_void) {
     if is_sck_screen_sample_stopped(sample_buffer) {
         let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -226,41 +199,27 @@ fn handle_screen_sample_buffer(slot: &SckFrameSlot, sample_buffer: *mut c_void) 
         return;
     }
     // SAFETY: [Category 8 — FFI] `sample_buffer` is a valid non-null `CMSampleBufferRef`.
-    let pb = unsafe { CMSampleBufferGetImageBuffer(sample_buffer) };
-    if pb.is_null() {
+    let pb_ptr = unsafe { CMSampleBufferGetImageBuffer(sample_buffer) };
+    if pb_ptr.is_null() {
         return;
     }
-    let Some(_lock) = PixelBufferLockGuard::lock_readonly(pb) else {
+    // SAFETY: [Category 8 — FFI] `pb_ptr` is a valid non-null `CVPixelBufferRef` owned by `sample_buffer`.
+    let Some(retained_pb) = (unsafe { MacosPixelBuffer::retain_raw(pb_ptr) }) else {
         return;
     };
-    // SAFETY: [Category 8 — FFI] `pb` is non-null and read-only locked via `_lock`.
-    let w = unsafe { CVPixelBufferGetWidth(pb) };
-    // SAFETY: [Category 8 — FFI] `pb` is valid and locked read-only.
-    let h = unsafe { CVPixelBufferGetHeight(pb) };
-    // SAFETY: [Category 8 — FFI] `pb` is valid and locked read-only.
-    let bpr = unsafe { CVPixelBufferGetBytesPerRow(pb) };
-    // SAFETY: [Category 8 — FFI] `pb` is valid and locked read-only.
-    let base = unsafe { CVPixelBufferGetBaseAddress(pb) };
-    let (Ok(w32), Ok(h32)) = (u32::try_from(w), u32::try_from(h)) else {
-        return;
-    };
-    let Some(total_bytes) = bpr.checked_mul(h) else {
-        return;
-    };
-    if w32 == 0 || h32 == 0 || bpr == 0 || base.is_null() {
-        return;
-    }
-    // SAFETY: [Category 10 — Bounds] `base` is locked read-only for `bpr * h` bytes.
-    let src = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), total_bytes) };
-    let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-    if copy_bgra_strided_to_rgba(src, bpr, w32, h32, &mut guard.frame).is_ok() {
+    let prev_pb = {
+        let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.has_frame = true;
         guard.frame_seq = slot
             .global_frame_seq
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
+        let prev = guard.latest_pb.replace(retained_pb);
         slot.cv.notify_all();
-    }
+        prev
+    };
+    // Release the previous IOSurface-backed CVPixelBuffer outside `slot.state`.
+    drop(prev_pb);
 }
 
 declare_class!(
@@ -314,7 +273,7 @@ pub(super) fn build_stream_config(target: SckCaptureTarget) -> Result<Retained<A
         let _: () = msg_send![&*cfg, setWidth: usize::try_from(target.width).unwrap_or(1)];
         let _: () = msg_send![&*cfg, setHeight: usize::try_from(target.height).unwrap_or(1)];
         let _: () = msg_send![&*cfg, setMinimumFrameInterval: cm_time_for_fps(target.max_fps)];
-        let _: () = msg_send![&*cfg, setQueueDepth: 3isize];
+        let _: () = msg_send![&*cfg, setQueueDepth: 5isize];
         let _: () = msg_send![&*cfg, setPixelFormat: K_CV_PIXEL_FORMAT_BGRA];
         let _: () = msg_send![&*cfg, setShowsCursor: target.include_cursor];
         Ok(cfg)

@@ -46,6 +46,7 @@ import { useScreenWakeLock } from "./useScreenWakeLock";
 import { useSnugVirtualConsole } from "./useSnugVirtualConsole";
 import { useViewerOrientation } from "./useViewerOrientation";
 import { useViewerSession } from "./useViewerSession";
+import { computeViewportAutoOutputScalePermille } from "./sessionLifecycle";
 import { VideoStage, type ClientRenderTelemetry } from "./VideoStage";
 import { StatsTelemetryHud } from "./StatsTelemetryHud";
 import {
@@ -193,7 +194,7 @@ export function ViewerPage({
   const lastSyncedTouchModeRef = useRef<TouchMode | null>(null);
   const savedTouchModeRef = useRef<TouchMode | null>(null);
   const lastPushedQualityRef = useRef<{ peer: IControllerPeer; quality: QualitySettings } | null>(null);
-  const lastPushedOutputScaleRef = useRef<{ peer: IControllerPeer; scale: OutputScalePermille } | null>(null);
+  const lastPushedOutputScaleRef = useRef<{ peer: IControllerPeer; scale: number } | null>(null);
   const sawActiveVirtualRef = useRef(false);
   const lastSentLandscapeRef = useRef<boolean | null>(null);
   const keyboardOpenRef = useRef(false);
@@ -361,7 +362,8 @@ export function ViewerPage({
       lastSyncedTouchModeRef.current = session.settings.viewer.touchMode;
       setTouchMode(session.settings.viewer.touchMode);
     }
-    const nextScale: OutputScalePermille = session.settings.viewer.outputScalePermille === 500 ? 500 : 1000;
+    const explicitScale = session.settings.viewer.outputScalePermille;
+    const nextScale: OutputScalePermille = explicitScale === 500 ? 500 : 1000;
     setOutputScalePermille(nextScale);
     setShowStats(session.settings.viewer.showStats);
     setQuality(session.settings.quality);
@@ -371,18 +373,54 @@ export function ViewerPage({
         lastPushedQualityRef.current = { peer: session.peer, quality: session.settings.quality };
         session.peer.setQuality(session.settings.quality);
       }
-      const prevScale = lastPushedOutputScaleRef.current;
-      if (!prevScale || prevScale.peer !== session.peer) {
-        lastPushedOutputScaleRef.current = { peer: session.peer, scale: nextScale };
-        if (nextScale !== 1000) {
+      if (explicitScale !== undefined) {
+        const prevScale = lastPushedOutputScaleRef.current;
+        if (!prevScale || prevScale.peer !== session.peer) {
+          lastPushedOutputScaleRef.current = { peer: session.peer, scale: nextScale };
+          if (nextScale !== 1000) {
+            session.peer.setOutputScalePermille?.(nextScale);
+          }
+        } else if (prevScale.scale !== nextScale) {
+          lastPushedOutputScaleRef.current = { peer: session.peer, scale: nextScale };
           session.peer.setOutputScalePermille?.(nextScale);
         }
-      } else if (prevScale.scale !== nextScale) {
-        lastPushedOutputScaleRef.current = { peer: session.peer, scale: nextScale };
-        session.peer.setOutputScalePermille?.(nextScale);
       }
     }
   }, [session.settings, session.peer, session.peerState]);
+
+  // Viewport-aware automatic output scaling when the user has not pinned a manual outputScalePermille
+  useEffect(() => {
+    if (!session.peer || session.peerState !== "connected" || !session.settings) return;
+    if (session.settings.viewer.outputScalePermille !== undefined) return;
+    const activeDisplay =
+      session.displays.find((d) => d.id === session.activeDisplayId) ?? session.displays[0] ?? null;
+    if (!activeDisplay) return;
+    const viewport = measureStageViewport(stageRef.current, { isMobileApp: isNativeMobileApp });
+    const autoScale = computeViewportAutoOutputScalePermille({
+      hostDisplay: activeDisplay,
+      viewport,
+      scaleMode,
+    });
+    if (autoScale === null) return;
+    const prevScale = lastPushedOutputScaleRef.current;
+    if (!prevScale || prevScale.peer !== session.peer) {
+      lastPushedOutputScaleRef.current = { peer: session.peer, scale: autoScale };
+      if (autoScale !== 1000) {
+        session.peer.setOutputScalePermille?.(autoScale);
+      }
+    } else if (prevScale.scale !== autoScale) {
+      lastPushedOutputScaleRef.current = { peer: session.peer, scale: autoScale };
+      session.peer.setOutputScalePermille?.(autoScale);
+    }
+  }, [
+    isNativeMobileApp,
+    scaleMode,
+    session.activeDisplayId,
+    session.displays,
+    session.peer,
+    session.peerState,
+    session.settings,
+  ]);
 
   // Sync host-reported state upon connection while preserving user's saved quality preference and explicit mute choice
   useEffect(() => {

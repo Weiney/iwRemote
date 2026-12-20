@@ -261,6 +261,9 @@ struct WindowManager {
     tray_mouse_released: bool,
     web_context: WebContext,
     protocol_registered: bool,
+    loopback_origin: Option<String>,
+    #[cfg(target_os = "macos")]
+    _asset_server: Option<crate::asset_server::LoopbackAssetServer>,
     windows: HashMap<WindowId, ManagedWindow>,
     by_webview_id: HashMap<String, WindowId>,
     last_main_close_ask_at: Option<Instant>,
@@ -268,8 +271,12 @@ struct WindowManager {
     on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-fn iwr_app_url(hash_route: &str) -> String {
-    let base = if cfg!(target_os = "windows") {
+fn iwr_app_url_for_origin(loopback_origin: Option<&str>, hash_route: &str) -> String {
+    let owned_base;
+    let base: &str = if let Some(origin) = loopback_origin {
+        owned_base = format!("{}/", origin.trim_end_matches('/'));
+        &owned_base
+    } else if cfg!(target_os = "windows") {
         "http://iwr.localhost/"
     } else {
         "iwr://localhost/"
@@ -283,42 +290,74 @@ fn iwr_app_url(hash_route: &str) -> String {
     }
 }
 
-fn is_allowed_webview_navigation(uri: &str) -> bool {
+fn matches_exact_origin(uri: &str, origin: &str) -> bool {
+    if let Some(after_prefix) = uri.strip_prefix(origin) {
+        return after_prefix.is_empty()
+            || after_prefix.starts_with('/')
+            || after_prefix.starts_with('#')
+            || after_prefix.starts_with('?');
+    }
+    false
+}
+
+fn is_allowed_webview_navigation_for_origin(uri: &str, loopback_origin: Option<&str>) -> bool {
     if uri == "about:blank" {
         return true;
+    }
+    if let Some(origin) = loopback_origin {
+        return matches_exact_origin(uri, origin);
     }
     for origin in [
         "iwr://localhost",
         "http://iwr.localhost",
         "https://iwr.localhost",
     ] {
-        if let Some(after_prefix) = uri.strip_prefix(origin) {
-            return after_prefix.is_empty()
-                || after_prefix.starts_with('/')
-                || after_prefix.starts_with('#')
-                || after_prefix.starts_with('?');
+        if matches_exact_origin(uri, origin) {
+            return true;
         }
     }
     false
 }
 
-pub fn serve_custom_protocol_request(request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
-    let raw_path = request.uri().path();
+#[cfg(test)]
+fn is_allowed_webview_navigation(uri: &str) -> bool {
+    is_allowed_webview_navigation_for_origin(uri, None)
+}
+
+fn is_allowed_ipc_origin(uri: &str, loopback_origin: Option<&str>) -> bool {
+    if let Some(origin) = loopback_origin {
+        return matches_exact_origin(uri, origin);
+    }
+    for origin in [
+        "iwr://localhost",
+        "http://iwr.localhost",
+        "https://iwr.localhost",
+    ] {
+        if matches_exact_origin(uri, origin) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_embedded_asset(raw_path: &str) -> Option<(&'static str, &'static [u8])> {
     let normalized = if raw_path.is_empty() || raw_path == "/" {
         "/index.html"
     } else {
         raw_path
     };
 
-    let resolved = embedded_assets::get_embedded_asset(normalized).or_else(|| {
+    embedded_assets::get_embedded_asset(normalized).or_else(|| {
         if !normalized.contains('.') {
             embedded_assets::get_embedded_asset("/index.html")
         } else {
             None
         }
-    });
+    })
+}
 
-    match resolved {
+pub fn serve_custom_protocol_request(request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    match resolve_embedded_asset(request.uri().path()) {
         Some((content_type, bytes)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
@@ -2007,6 +2046,24 @@ impl WindowManager {
 
         let webview_data_dir = router.data_dir().join("webview");
         let _ = std::fs::create_dir_all(&webview_data_dir);
+
+        #[cfg(target_os = "macos")]
+        let (asset_server, loopback_origin) =
+            match crate::asset_server::LoopbackAssetServer::start(resolve_embedded_asset) {
+                Ok(srv) => {
+                    let origin = srv.origin().to_string();
+                    (Some(srv), Some(origin))
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[iwr-desktop] loopback asset server unavailable ({err}); falling back to iwr:// custom protocol"
+                    );
+                    (None, None)
+                }
+            };
+        #[cfg(not(target_os = "macos"))]
+        let loopback_origin: Option<String> = None;
+
         Self {
             router,
             start_minimized,
@@ -2020,6 +2077,9 @@ impl WindowManager {
             tray_mouse_released: false,
             web_context: WebContext::new(Some(webview_data_dir)),
             protocol_registered: false,
+            loopback_origin,
+            #[cfg(target_os = "macos")]
+            _asset_server: asset_server,
             windows: HashMap::new(),
             by_webview_id: HashMap::new(),
             last_main_close_ask_at: None,
@@ -2339,9 +2399,11 @@ impl WindowManager {
             mac_transparent,
             matches!(kind, WindowKind::Main) && self.start_minimized,
         );
-        let url = iwr_app_url(hash_route);
+        let url = iwr_app_url_for_origin(self.loopback_origin.as_deref(), hash_route);
         let ipc_router = self.router.clone();
         let ipc_wid = webview_id.clone();
+        let ipc_origin = self.loopback_origin.clone();
+        let nav_origin = self.loopback_origin.clone();
 
         let mut builder = WebViewBuilder::with_web_context(&mut self.web_context)
             .with_id(&webview_id)
@@ -2366,7 +2428,7 @@ impl WindowManager {
             builder = builder.with_background_color(bg_color);
         }
 
-        if !cfg!(target_os = "linux") || !self.protocol_registered {
+        if self.loopback_origin.is_none() && (!cfg!(target_os = "linux") || !self.protocol_registered) {
             builder = builder.with_custom_protocol("iwr".to_string(), move |_wid, req| {
                 serve_custom_protocol_request(&req)
             });
@@ -2375,6 +2437,11 @@ impl WindowManager {
 
         let webview = builder
             .with_ipc_handler(move |req: Request<String>| {
+                let sender_uri = req.uri().to_string();
+                if !is_allowed_ipc_origin(&sender_uri, ipc_origin.as_deref()) {
+                    eprintln!("[iwr-desktop] rejected IPC from unauthorized origin: {sender_uri}");
+                    return;
+                }
                 let body = req.body();
                 if let Some(req_id) = peek_fast_window_drag(body) {
                     ipc_router.emit_ui_cmd(DesktopUiCmd::DragWindow {
@@ -2394,7 +2461,9 @@ impl WindowManager {
                 }
                 ipc_router.spawn_rpc(ipc_wid.clone(), body.clone());
             })
-            .with_navigation_handler(|uri: String| is_allowed_webview_navigation(&uri))
+            .with_navigation_handler(move |uri: String| {
+                is_allowed_webview_navigation_for_origin(&uri, nav_origin.as_deref())
+            })
             .with_url(url)
             .build(&*window)
             .map_err(|e| format!("failed to build WebView '{webview_id}': {e}"))?;
@@ -3110,6 +3179,16 @@ impl WindowManager {
             },
             true,
         );
+        self.sync_active_viewer_lan_throttle();
+    }
+
+    fn sync_active_viewer_lan_throttle(&self) {
+        let active_viewers = self
+            .windows
+            .values()
+            .filter(|w| matches!(w.kind, WindowKind::Viewer { .. }))
+            .count();
+        self.router.set_active_viewer_sessions(active_viewers);
     }
 
     fn hide_main_to_tray(&mut self) {
@@ -3207,6 +3286,7 @@ impl WindowManager {
             }
             WindowKind::Viewer { ref session_id } => {
                 self.router.discard_pending_viewer(session_id);
+                self.sync_active_viewer_lan_throttle();
             }
             WindowKind::ControlBar => {}
         }
@@ -4566,6 +4646,45 @@ mod tests {
             assert!(
                 !is_allowed_webview_navigation(rejected),
                 "expected rejected navigation URI: {rejected}"
+            );
+        }
+
+        // Loopback origin mode (macOS SecureContext) locks navigation & IPC strictly to active port
+        let active = Some("http://127.0.0.1:21129");
+        assert_eq!(
+            iwr_app_url_for_origin(active, "/viewer/abc"),
+            "http://127.0.0.1:21129/#/viewer/abc"
+        );
+        for allowed in [
+            "about:blank",
+            "http://127.0.0.1:21129",
+            "http://127.0.0.1:21129/",
+            "http://127.0.0.1:21129/#/viewer/abc",
+            "http://127.0.0.1:21129/?k=1",
+        ] {
+            assert!(
+                is_allowed_webview_navigation_for_origin(allowed, active),
+                "expected allowed loopback nav: {allowed}"
+            );
+        }
+        assert!(!is_allowed_ipc_origin("about:blank", active));
+        assert!(is_allowed_ipc_origin("http://127.0.0.1:21129/#/viewer/abc", active));
+        for blocked in [
+            "http://127.0.0.1:21130/",
+            "http://127.0.0.1:211290/",
+            "http://127.0.0.1:21129@evil.example/",
+            "http://127.0.0.1:21129.evil.example/",
+            "http://localhost:21129/",
+            "iwr://localhost/",
+            "https://evil.example/",
+        ] {
+            assert!(
+                !is_allowed_webview_navigation_for_origin(blocked, active),
+                "expected blocked loopback nav: {blocked}"
+            );
+            assert!(
+                !is_allowed_ipc_origin(blocked, active),
+                "expected blocked loopback IPC: {blocked}"
             );
         }
     }

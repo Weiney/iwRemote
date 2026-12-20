@@ -27,7 +27,7 @@ impl SourcePixelFormat {
     }
 }
 
-fn convert_bgra_row_to_rgba(src_row: &[u8], dst_row: &mut [u8]) {
+fn convert_bgra_row_to_rgba_scalar(src_row: &[u8], dst_row: &mut [u8]) {
     let (src_pixels, _) = src_row.as_chunks::<4>();
     let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
     for (s, d) in src_pixels.iter().zip(dst_pixels.iter_mut()) {
@@ -38,6 +38,40 @@ fn convert_bgra_row_to_rgba(src_row: &[u8], dst_row: &mut [u8]) {
             | 0xFF00_0000;
         *d = rgba.to_le_bytes();
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn convert_bgra_row_to_rgba(src_row: &[u8], dst_row: &mut [u8]) {
+    use core::arch::aarch64::{uint8x16x4_t, vdupq_n_u8, vld4q_u8, vst4q_u8};
+
+    let total_bytes = src_row.len().min(dst_row.len()) & !3;
+    let simd_bytes = total_bytes & !63; // 16 pixels (64 bytes) per NEON iteration
+    if simd_bytes > 0 {
+        let mut off = 0usize;
+        // SAFETY: [Category 10 — Bounds] `aarch64` guarantees NEON (`asimd`), and `off + 64 <= simd_bytes <= src_row.len().min(dst_row.len())`.
+        unsafe {
+            let opaque_alpha = vdupq_n_u8(255);
+            let src_ptr = src_row.as_ptr();
+            let dst_ptr = dst_row.as_mut_ptr();
+            while off < simd_bytes {
+                let bgra = vld4q_u8(src_ptr.add(off));
+                let rgba = uint8x16x4_t(bgra.2, bgra.1, bgra.0, opaque_alpha);
+                vst4q_u8(dst_ptr.add(off), rgba);
+                off += 64;
+            }
+        }
+    }
+    if simd_bytes < total_bytes {
+        convert_bgra_row_to_rgba_scalar(
+            &src_row[simd_bytes..total_bytes],
+            &mut dst_row[simd_bytes..total_bytes],
+        );
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn convert_bgra_row_to_rgba(src_row: &[u8], dst_row: &mut [u8]) {
+    convert_bgra_row_to_rgba_scalar(src_row, dst_row);
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -407,5 +441,41 @@ mod tests {
         // sRGB(0.25) = round((1.055 * 0.25^(1/2.4) - 0.055) * 255) = 137
         assert_eq!(&out.rgba[0..4], &[255, 137, 0, 255]);
         assert_eq!(&out.rgba[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn bgra_row_conversion_matches_scalar_reference_across_widths_and_padded_strides() {
+        for width in [1u32, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 127, 192] {
+            let height = 3u32;
+            let tight_stride = (width as usize) * 4;
+            for pad in [0usize, 12, 64] {
+                let stride = tight_stride + pad;
+                let mut src = vec![0x5Au8; stride * (height as usize)];
+                for y in 0..(height as usize) {
+                    for x in 0..(width as usize) {
+                        let off = y * stride + x * 4;
+                        src[off] = ((x * 7 + y * 13) & 0xff) as u8; // B
+                        src[off + 1] = ((x * 11 + y * 5) & 0xff) as u8; // G
+                        src[off + 2] = ((x * 3 + y * 19) & 0xff) as u8; // R
+                        src[off + 3] = ((x + y) & 0xff) as u8; // A (must become 255)
+                    }
+                }
+                let mut actual = RawRgbaFrame::default();
+                copy_bgra_strided_to_rgba(&src, stride, width, height, &mut actual)
+                    .expect("strided BGRA copy ok");
+
+                let mut expected = vec![0u8; tight_stride * (height as usize)];
+                for y in 0..(height as usize) {
+                    convert_bgra_row_to_rgba_scalar(
+                        &src[y * stride..y * stride + tight_stride],
+                        &mut expected[y * tight_stride..(y + 1) * tight_stride],
+                    );
+                }
+                assert_eq!(
+                    actual.rgba, expected,
+                    "byte-exact mismatch at width={width}, pad={pad}"
+                );
+            }
+        }
     }
 }

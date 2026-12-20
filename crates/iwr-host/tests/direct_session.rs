@@ -7065,6 +7065,49 @@ fn h264_session_driver_falls_back_to_tiled_on_hw_init_failure_and_emits_lossless
     assert!(!driver.has_pending_lossless_settle());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hardware_h264_driver_encodes_under_codec_preference_auto() {
+    use iwr_host::h264_session::{H264SessionDriver, H264StepOutcome, H264StepRequest};
+    use iwr_protocol::{
+        decode_h264_video_payload, scan_annex_b_nal_types, CodecPreference, QualityPreset,
+        QualitySettings, H264_FLAG_KEYFRAME, VIDEO_CODEC_H264,
+    };
+
+    let frame = iwr_capture::render_synthetic_rgba(640, 360, 0);
+    let req = H264StepRequest {
+        quality: QualitySettings {
+            preset: QualityPreset::Balanced,
+            bitrate_kbps: None,
+            fps: None,
+            codec: CodecPreference::Auto,
+        },
+        abr_scale: 1000,
+        abr_fps: 60,
+        force_keyframe: true,
+        needs_full_encode: true,
+        allow_lossless_settle: false,
+        allow_settle_pass: false,
+        use_tiled_settle: true,
+        measure_time: false,
+    };
+
+    // Real hardware path (fake_capture = false) uses VideoToolbox under CodecPreference::Auto.
+    let mut driver = H264SessionDriver::new(false);
+    let encoded = match driver.encode_step(&frame, req, std::time::Instant::now()) {
+        H264StepOutcome::Encoded { frame, .. } => frame,
+        H264StepOutcome::Idle => panic!("expected VideoToolbox IDR keyframe"),
+        H264StepOutcome::FallbackToTiled => {
+            panic!("expected VideoToolbox hardware H.264 encoder to succeed on macOS")
+        }
+    };
+    assert_eq!(encoded.codec, VIDEO_CODEC_H264);
+    let (flags, annex_b) = decode_h264_video_payload(&encoded.bytes).expect("valid H.264 payload");
+    assert_ne!(flags & H264_FLAG_KEYFRAME, 0);
+    let nals = scan_annex_b_nal_types(annex_b);
+    assert!(nals.contains(&7) && nals.contains(&8) && nals.contains(&5));
+}
+
 #[tokio::test]
 async fn live_session_streams_h264_keyframes_deltas_resize_wake_and_codec_transitions() {
     use iwr_protocol::{
@@ -7206,14 +7249,15 @@ async fn live_session_streams_h264_keyframes_deltas_resize_wake_and_codec_transi
     }
     assert!(saw_resized_idr, "expected 320x180 H.264 IDR keyframe");
 
-    // 4. WakeDisplay forces a fresh IDR keyframe, and switching codec back to Auto resumes VIDEO_CODEC_TILED.
+    // 4. WakeDisplay forces a fresh IDR keyframe; Auto keeps H.264 when client supports it;
+    //    explicit Jpeg resumes VIDEO_CODEC_TILED.
     client.send_control(&DirectControlMsg::WakeDisplay).await;
     let mut saw_wake_idr = false;
     let deadline3 = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < deadline3 {
         if let Some((CHAN_VIDEO, payload)) = client.recv_decrypted(Duration::from_millis(500)).await
         {
-            let (hdr, body) = VideoFrameHeader::decode(&payload).expect("decode video header");
+            let (hdr, body) = VideoFrameHeader::decode(&payload).expect("valid video header");
             client
                 .send_control(&DirectControlMsg::VideoAck { seq: hdr.frame_seq })
                 .await;
@@ -7228,6 +7272,7 @@ async fn live_session_streams_h264_keyframes_deltas_resize_wake_and_codec_transi
     }
     assert!(saw_wake_idr, "expected IDR keyframe after WakeDisplay");
 
+    // Switching to Auto in synthetic fake-capture mode (no hardware encoder) falls back to Tiled.
     client
         .send_control(&DirectControlMsg::SetQuality {
             quality: QualitySettings {
@@ -7238,7 +7283,75 @@ async fn live_session_streams_h264_keyframes_deltas_resize_wake_and_codec_transi
             },
         })
         .await;
-    let mut saw_tiled_after_switch = false;
+    let mut saw_tiled_under_auto_fake = false;
+    let deadline_auto = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline_auto {
+        if let Some((CHAN_VIDEO, payload)) = client.recv_decrypted(Duration::from_millis(500)).await
+        {
+            let (hdr, _) = VideoFrameHeader::decode(&payload).expect("decode video header");
+            client
+                .send_control(&DirectControlMsg::VideoAck { seq: hdr.frame_seq })
+                .await;
+            if hdr.codec == VIDEO_CODEC_TILED {
+                saw_tiled_under_auto_fake = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_tiled_under_auto_fake,
+        "expected VIDEO_CODEC_TILED under CodecPreference::Auto when running synthetic fake-capture without hardware H.264"
+    );
+
+    // Switching explicitly to H264 re-activates VIDEO_CODEC_H264 with a fresh IDR keyframe.
+    client
+        .send_control(&DirectControlMsg::SetQuality {
+            quality: QualitySettings {
+                preset: QualityPreset::Balanced,
+                bitrate_kbps: None,
+                fps: None,
+                codec: CodecPreference::H264,
+            },
+        })
+        .await;
+    let mut saw_h264_reentry = false;
+    let deadline_reentry = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline_reentry {
+        if let Some((CHAN_VIDEO, payload)) = client.recv_decrypted(Duration::from_millis(500)).await
+        {
+            let (hdr, body) = VideoFrameHeader::decode(&payload).expect("decode video header");
+            client
+                .send_control(&DirectControlMsg::VideoAck { seq: hdr.frame_seq })
+                .await;
+            if hdr.codec == VIDEO_CODEC_H264 {
+                let (flags, _) = decode_h264_video_payload(body).expect("valid H.264 re-entry");
+                assert_ne!(
+                    flags & H264_FLAG_KEYFRAME,
+                    0,
+                    "re-entering H.264 must emit a fresh IDR keyframe"
+                );
+                saw_h264_reentry = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_h264_reentry,
+        "expected fresh H.264 IDR keyframe after switching back to CodecPreference::H264"
+    );
+
+    // Switching explicitly to Jpeg forces VIDEO_CODEC_TILED even when h264_codec=true.
+    client
+        .send_control(&DirectControlMsg::SetQuality {
+            quality: QualitySettings {
+                preset: QualityPreset::Balanced,
+                bitrate_kbps: None,
+                fps: None,
+                codec: CodecPreference::Jpeg,
+            },
+        })
+        .await;
+    let mut saw_tiled_after_jpeg = false;
     let deadline4 = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < deadline4 {
         if let Some((CHAN_VIDEO, payload)) = client.recv_decrypted(Duration::from_millis(500)).await
@@ -7248,14 +7361,56 @@ async fn live_session_streams_h264_keyframes_deltas_resize_wake_and_codec_transi
                 .send_control(&DirectControlMsg::VideoAck { seq: hdr.frame_seq })
                 .await;
             if hdr.codec == VIDEO_CODEC_TILED {
-                saw_tiled_after_switch = true;
+                saw_tiled_after_jpeg = true;
                 break;
             }
         }
     }
     assert!(
-        saw_tiled_after_switch,
-        "expected VIDEO_CODEC_TILED after switching codec back to Auto"
+        saw_tiled_after_jpeg,
+        "expected VIDEO_CODEC_TILED after switching codec explicitly to Jpeg"
+    );
+
+    // Auto with h264_codec=false falls back to VIDEO_CODEC_TILED.
+    client
+        .send_control(&DirectControlMsg::SetQuality {
+            quality: QualitySettings {
+                preset: QualityPreset::Balanced,
+                bitrate_kbps: None,
+                fps: None,
+                codec: CodecPreference::Auto,
+            },
+        })
+        .await;
+    client
+        .send_control(&DirectControlMsg::StreamCaps {
+            tiled_codec: true,
+            h264_codec: false,
+            max_inflight: 6,
+            lossless_settle: false,
+            cursor_shape: false,
+            text_focus: false,
+            output_scale_permille: Some(250),
+        })
+        .await;
+    let mut saw_tiled_auto_no_cap = false;
+    let deadline5 = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline5 {
+        if let Some((CHAN_VIDEO, payload)) = client.recv_decrypted(Duration::from_millis(500)).await
+        {
+            let (hdr, _) = VideoFrameHeader::decode(&payload).expect("decode video header");
+            client
+                .send_control(&DirectControlMsg::VideoAck { seq: hdr.frame_seq })
+                .await;
+            if hdr.codec == VIDEO_CODEC_TILED {
+                saw_tiled_auto_no_cap = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_tiled_auto_no_cap,
+        "expected VIDEO_CODEC_TILED under Auto when client disables h264_codec"
     );
 
     let _ = client.ws.close(None).await;
