@@ -1,9 +1,12 @@
 import { useCallback, useState } from "react";
 import {
   DEFAULT_DIRECT_PORT,
+  isDesktopScreenMode,
+  normalizeFingerprint,
   normalizeHostAddr,
   normalizeMacAddr,
   randomId,
+  type ActiveHostSession,
   type AddressBookEntry,
   type LanPeer,
   type Platform,
@@ -16,6 +19,11 @@ import { useAdapter } from "../shared/context";
 import { findMatchingBookEntry } from "../shared/deviceIdentity";
 import { primeRemoteAudioContext } from "../viewer/useRemoteAudio";
 import { connectErrorKey } from "./format";
+import {
+  checkLoopGuardBlock,
+  getInboundDesktopControllerFingerprints,
+  loopGuardErrorKey,
+} from "./loopGuard";
 import {
   MAX_MOBILE_POOLED_SESSIONS,
   useMobileSessions,
@@ -129,6 +137,34 @@ export function useConnect() {
             addr: normalized,
             altAddrs: cleanAlts,
           });
+          const resolvedTargetFp =
+            normalizeFingerprint(fp) ??
+            normalizeFingerprint(matchedLanPeer?.fingerprint) ??
+            normalizeFingerprint(matchedBook?.fingerprint) ??
+            normalizeFingerprint(existingRecent?.fingerprint);
+          if (isDesktopScreenMode(mode) && resolvedTargetFp) {
+            const [listenStatus, hostSessions] = await Promise.all([
+              adapter.getHostListenStatus ? adapter.getHostListenStatus().catch(() => null) : Promise.resolve(null),
+              adapter.host ? adapter.host.listSessions().catch(() => [] as ActiveHostSession[]) : Promise.resolve([] as ActiveHostSession[]),
+            ]);
+            const localHostFp =
+              normalizeFingerprint(listenStatus?.fingerprint) ??
+              normalizeFingerprint(adapter.getClientIdentity().hostFingerprint);
+            const inboundControllers = getInboundDesktopControllerFingerprints(hostSessions);
+            const blockReason = checkLoopGuardBlock({
+              targetFingerprint: resolvedTargetFp,
+              mode,
+              localHostFingerprint: localHostFp,
+              inboundDesktopControllers: inboundControllers,
+            });
+            if (blockReason) {
+              if (providedSessionId) {
+                void adapter.clearLocalAuthSession?.(resolvedSessionId)?.catch(() => {});
+              }
+              setErrorKey(loopGuardErrorKey(blockReason));
+              return false;
+            }
+          }
           const resolvedTargetName = matchedBook?.alias.trim() || targetName || existingRecent?.name;
           const resolvedTargetPlatform = targetPlatform ?? matchedBook?.platform ?? existingRecent?.platform;
           const viewerParams: ViewerParams = {

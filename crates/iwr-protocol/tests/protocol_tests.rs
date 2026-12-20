@@ -203,6 +203,7 @@ fn wire_json_messages_and_binary_headers_round_trip() {
             id: "0123456789abcdef".to_string(),
             name: "iPhone".to_string(),
             platform: Platform::Ios,
+            host_fingerprint: None,
         },
         mode: SessionMode::Control,
         viewport: None,

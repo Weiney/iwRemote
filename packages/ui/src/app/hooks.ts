@@ -1,14 +1,23 @@
-import { createContext, useCallback, useContext, useEffect, useReducer, useState } from "react";
-import type {
-  AddressBookEntry,
-  HostListenStatus,
-  LanPeer,
-  RecentEntry,
-  Settings,
-  ThemeSetting,
-  Unsubscribe,
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useState } from "react";
+import {
+  normalizeFingerprint,
+  type ActiveHostSession,
+  type AddressBookEntry,
+  type HostListenStatus,
+  type LanPeer,
+  type RecentEntry,
+  type SessionMode,
+  type Settings,
+  type ThemeSetting,
+  type Unsubscribe,
 } from "@iwr/protocol";
 import { useAdapter } from "../shared/context";
+import {
+  checkLoopGuardBlock,
+  getInboundDesktopControllerFingerprints,
+  getPeerLoopGuardStatus,
+  type LoopGuardBlockReason,
+} from "./loopGuard";
 
 /** Value loaded once, then kept fresh by a subscription (a pushed value wins over a late load). */
 export function useLive<T>(
@@ -44,6 +53,60 @@ export function useHostListenStatus(): HostListenStatus | undefined {
   const load = useCallback(() => adapter.getHostListenStatus!(), [adapter]);
   const sub = useCallback((cb: (s: HostListenStatus) => void) => adapter.onHostListenStatus!(cb), [adapter]);
   return useLive(hasListen ? load : null, hasListen ? sub : null);
+}
+
+export function useActiveHostSessions(): ActiveHostSession[] {
+  const adapter = useAdapter();
+  const host = adapter.host;
+  const load = useCallback(async () => (host ? host.listSessions() : []), [host]);
+  const sub = useCallback(
+    (cb: (sessions: ActiveHostSession[]) => void) => (host ? host.onSessions(cb) : () => {}),
+    [host],
+  );
+  return useLive(host ? load : null, host ? sub : null) ?? [];
+}
+
+export function useLoopGuard(): {
+  localHostFingerprint: string | undefined;
+  inboundDesktopControllers: ReadonlySet<string>;
+  getBlockReason: (targetFingerprint: string | null | undefined, mode: SessionMode) => LoopGuardBlockReason | null;
+  getPeerGuardStatus: (targetFingerprint: string | null | undefined) => LoopGuardBlockReason | null;
+} {
+  const adapter = useAdapter();
+  const listenStatus = useHostListenStatus();
+  const hostSessions = useActiveHostSessions();
+  const localHostFingerprint =
+    normalizeFingerprint(listenStatus?.fingerprint) ??
+    normalizeFingerprint(adapter.getClientIdentity().hostFingerprint);
+  const inboundDesktopControllers = useMemo(
+    () => getInboundDesktopControllerFingerprints(hostSessions),
+    [hostSessions],
+  );
+  const getBlockReason = useCallback(
+    (targetFingerprint: string | null | undefined, mode: SessionMode) =>
+      checkLoopGuardBlock({
+        targetFingerprint,
+        mode,
+        localHostFingerprint,
+        inboundDesktopControllers,
+      }),
+    [localHostFingerprint, inboundDesktopControllers],
+  );
+  const getPeerGuardStatus = useCallback(
+    (targetFingerprint: string | null | undefined) =>
+      getPeerLoopGuardStatus({
+        targetFingerprint,
+        localHostFingerprint,
+        inboundDesktopControllers,
+      }),
+    [localHostFingerprint, inboundDesktopControllers],
+  );
+  return {
+    localHostFingerprint,
+    inboundDesktopControllers,
+    getBlockReason,
+    getPeerGuardStatus,
+  };
 }
 
 export function useLanPeers(): { peers: LanPeer[]; probing: boolean; probe: () => Promise<void> } {

@@ -29,6 +29,8 @@ const KNOWN_REASONS = new Set([
   "bind_failed",
   "auth_failed",
   "fingerprint_mismatch",
+  "reciprocal_control",
+  "self_connection",
   "unreachable",
   "protocol_error",
   "error",
@@ -428,7 +430,11 @@ export function ClosedOverlay({
   const t = useT();
   const effectiveReason = authFail ?? closedReason;
   const reasonLabel = formatCloseReason(t, effectiveReason);
-  const isSecurityAlert = effectiveReason === "fingerprint_mismatch" || effectiveReason === "protocol_error";
+  const isSecurityAlert =
+    effectiveReason === "fingerprint_mismatch" ||
+    effectiveReason === "protocol_error" ||
+    effectiveReason === "reciprocal_control" ||
+    effectiveReason === "self_connection";
   const isCalmClose =
     !authFail &&
     !reconnectError &&
@@ -467,7 +473,9 @@ export function ClosedOverlay({
           </p>
         )}
         <div className="iwr-v-card__actions">
-          {effectiveReason !== "fingerprint_mismatch" && handleRetry && (
+          {effectiveReason !== "fingerprint_mismatch" &&
+            effectiveReason !== "self_connection" &&
+            handleRetry && (
             <button
               type="button"
               className="iwr-v-btn iwr-v-btn--primary"

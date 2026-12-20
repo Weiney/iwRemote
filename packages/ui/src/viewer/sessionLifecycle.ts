@@ -85,6 +85,7 @@ export interface BuildAttemptPeerInput {
   readonly pinnedFingerprint: string | undefined;
   readonly resumeToken: ResumeTokenRecord | null;
   readonly initialViewport?: ViewportSnapshot;
+  readonly isInboundDesktopController?: (remoteFingerprint: string) => boolean;
 }
 
 export function isCoarseTouchWebDevice(): boolean {
@@ -105,6 +106,7 @@ export function buildControllerPeerOptions(input: BuildAttemptPeerInput): Contro
     pinnedFingerprint,
     resumeToken,
     initialViewport,
+    isInboundDesktopController,
   } = input;
   const clientIdentity = adapter.getClientIdentity();
   const initialTouchMode = settings?.viewer.touchMode ?? "inertial";
@@ -143,6 +145,7 @@ export function buildControllerPeerOptions(input: BuildAttemptPeerInput): Contro
     ...(outputScalePermille !== undefined && outputScalePermille !== 1000 ? { outputScalePermille } : {}),
     ...(initialViewport ? { initialViewport } : {}),
     preferVirtualDisplay,
+    ...(isInboundDesktopController ? { isInboundDesktopController } : {}),
   };
   return opts;
 }

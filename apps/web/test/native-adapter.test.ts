@@ -111,6 +111,63 @@ describe("createNativeDesktopAdapter (window.__IWR_NATIVE__)", () => {
     ]);
   });
 
+  it("includes normalized hostFingerprint in getClientIdentity and bridges viewer.reportTarget", async () => {
+    window.__IWR_NATIVE_BOOT__ = {
+      platform: "macos",
+      appVersion: "3.1.3",
+      clientId: "0123456789abcdef",
+      hostFingerprint: " AABBCCDD11223344 ",
+      deviceName: "Workstation-Mac",
+    };
+
+    const settings = defaultSettings("Workstation-Mac");
+    const { bridge, calls } = createMockNativeBridge((method) => {
+      if (method === "app.bootstrap") {
+        return {
+          platform: "macos",
+          appVersion: "3.1.3",
+          clientId: "0123456789abcdef",
+          settings,
+          listenStatus: {
+            listening: true,
+            port: 21120,
+            fingerprint: "aabbccdd11223344",
+            addrs: ["192.0.2.10:21120"],
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const adapter = createNativeDesktopAdapter(bridge);
+    activeAdapters.push(adapter);
+
+    expect(adapter.getClientIdentity()).toEqual({
+      id: "0123456789abcdef",
+      name: "Workstation-Mac",
+      platform: "macos",
+      hostFingerprint: "aabbccdd11223344",
+    });
+
+    await adapter.ready;
+    await adapter.reportViewerTarget?.("sess-1", {
+      fingerprint: "5566778899AABBCC",
+      mode: "control",
+    });
+    await adapter.reportViewerTarget?.("sess-1", null);
+
+    expect(calls.filter((c) => c.method === "viewer.reportTarget")).toEqual([
+      {
+        method: "viewer.reportTarget",
+        params: { sessionId: "sess-1", fingerprint: "5566778899aabbcc", mode: "control" },
+      },
+      {
+        method: "viewer.reportTarget",
+        params: { sessionId: "sess-1", fingerprint: null },
+      },
+    ]);
+  });
+
   it("bridges settings, LAN discovery, host controls, and live push events without duplicate emissions", async () => {
     let currentSettings = defaultSettings("Studio-Host");
     const { bridge, calls, emit } = createMockNativeBridge((method, params, push) => {

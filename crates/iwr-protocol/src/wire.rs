@@ -50,6 +50,14 @@ pub enum SessionMode {
     Terminal,
 }
 
+impl SessionMode {
+    /// Returns true for desktop-screen modes that stream video and can create
+    /// reciprocal/self feedback loops (`Control` and `View`), false for `File`/`Terminal`.
+    pub const fn is_desktop_screen(self) -> bool {
+        matches!(self, Self::Control | Self::View)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthMethod {
@@ -66,6 +74,8 @@ pub enum AuthFailReason {
     Timeout,
     Disabled,
     Busy,
+    ReciprocalControl,
+    SelfConnection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -261,12 +271,50 @@ pub enum CtlHelloTag {
     CtlHello,
 }
 
+/// Normalizes and validates a 16-hex Ed25519 host fingerprint to lowercase.
+pub fn normalize_fingerprint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn deserialize_optional_fingerprint<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(s) => normalize_fingerprint(&s)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("invalid hostFingerprint: expected 16 hex characters")),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelloClientInfo {
     pub id: String,
     pub name: String,
     pub platform: Platform,
+    #[serde(
+        default,
+        rename = "hostFingerprint",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_fingerprint"
+    )]
+    pub host_fingerprint: Option<String>,
+}
+
+impl HelloClientInfo {
+    pub fn normalized_host_fingerprint(&self) -> Option<String> {
+        self.host_fingerprint
+            .as_deref()
+            .and_then(normalize_fingerprint)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1744,6 +1792,83 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<DirectControlMsg>(&req_json).unwrap(),
             req
+        );
+    }
+
+    #[test]
+    fn hello_client_info_host_fingerprint_roundtrip_and_validation() {
+        // Legacy client without hostFingerprint
+        let legacy_json = r#"{"id":"0123456789abcdef","name":"Legacy","platform":"windows"}"#;
+        let legacy: HelloClientInfo = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.host_fingerprint, None);
+        let serialized_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized_legacy.contains("hostFingerprint"));
+
+        // Explicit null hostFingerprint treated as None
+        let null_json = r#"{"id":"0123456789abcdef","name":"Web","platform":"web","hostFingerprint":null}"#;
+        let parsed_null: HelloClientInfo = serde_json::from_str(null_json).unwrap();
+        assert_eq!(parsed_null.host_fingerprint, None);
+
+        // Uppercase + whitespace normalized to lowercase 16-hex
+        let upper_json = r#"{"id":"0123456789abcdef","name":"Desktop","platform":"macos","hostFingerprint":"  AABBCCDD11223344 "}"#;
+        let parsed_upper: HelloClientInfo = serde_json::from_str(upper_json).unwrap();
+        assert_eq!(
+            parsed_upper.host_fingerprint.as_deref(),
+            Some("aabbccdd11223344")
+        );
+        assert_eq!(
+            parsed_upper.normalized_host_fingerprint().as_deref(),
+            Some("aabbccdd11223344")
+        );
+        let serialized_upper = serde_json::to_string(&parsed_upper).unwrap();
+        assert!(serialized_upper.contains(r#""hostFingerprint":"aabbccdd11223344""#));
+
+        // Invalid hostFingerprint strings rejected
+        for invalid in [
+            r#"{"id":"0123456789abcdef","name":"Bad","platform":"linux","hostFingerprint":""}"#,
+            r#"{"id":"0123456789abcdef","name":"Bad","platform":"linux","hostFingerprint":"short"}"#,
+            r#"{"id":"0123456789abcdef","name":"Bad","platform":"linux","hostFingerprint":"zzzzzzzzzzzzzzzz"}"#,
+            r#"{"id":"0123456789abcdef","name":"Bad","platform":"linux","hostFingerprint":"0123456789abcdef0"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<HelloClientInfo>(invalid).is_err(),
+                "expected invalid hostFingerprint to fail: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_fail_reason_loop_guard_variants_roundtrip() {
+        let reciprocal = DirectControlMsg::AuthResult {
+            ok: false,
+            permissions: None,
+            host_info: None,
+            reason: Some(AuthFailReason::ReciprocalControl),
+            retry: Some(false),
+            remaining: None,
+            resume_token: None,
+        };
+        let r_json = serde_json::to_string(&reciprocal).unwrap();
+        assert!(r_json.contains(r#""reason":"reciprocal_control""#));
+        assert_eq!(
+            serde_json::from_str::<DirectControlMsg>(&r_json).unwrap(),
+            reciprocal
+        );
+
+        let self_conn = DirectControlMsg::AuthResult {
+            ok: false,
+            permissions: None,
+            host_info: None,
+            reason: Some(AuthFailReason::SelfConnection),
+            retry: Some(false),
+            remaining: None,
+            resume_token: None,
+        };
+        let s_json = serde_json::to_string(&self_conn).unwrap();
+        assert!(s_json.contains(r#""reason":"self_connection""#));
+        assert_eq!(
+            serde_json::from_str::<DirectControlMsg>(&s_json).unwrap(),
+            self_conn
         );
     }
 }

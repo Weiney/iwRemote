@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -19,7 +19,8 @@ use iwr_input::{
 use iwr_lan::{enumerate_host_addrs, BeaconIdentity, LanBeacon};
 use iwr_protocol::{
     compute_transcript_hash, decode_base64_fixed, decode_json_slice, derive_session_keys,
-    encode_base64, encode_json_vec, is_valid_clipboard_image_id, x25519_diffie_hellman,
+    encode_base64, encode_json_vec, is_valid_clipboard_image_id, normalize_fingerprint,
+    x25519_diffie_hellman,
     x25519_keypair, AuthFailReason, AuthMethod, AutoLockPolicy, ClientViewportInfo,
     ClipboardImageChunkHeader, ClipboardImageMime, CodecPreference, CtlHello, DirectControlMsg,
     DirectionalCipher, DisplayInfo, FileChunkHeader, HelloAuthParams, HelloClientInfo,
@@ -202,6 +203,7 @@ pub(crate) struct SharedHostState {
     pub fake_capture: bool,
     pub fake_snug_companion: bool,
     pub simulated_text_focus: RwLock<Option<crate::text_focus::TextFocusProbeResult>>,
+    outbound_targets: RwLock<HashSet<String>>,
     sessions: Mutex<BTreeMap<String, LiveSessionRecord>>,
     pub events_tx: broadcast::Sender<HostRuntimeEvent>,
     shutdown_once: AtomicBool,
@@ -423,6 +425,63 @@ impl SharedHostState {
         guard.values().map(|r| r.summary.clone()).collect()
     }
 
+    pub fn set_outbound_targets<I, S>(&self, targets: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let normalized: HashSet<String> = targets
+            .into_iter()
+            .filter_map(|s| normalize_fingerprint(s.as_ref()))
+            .collect();
+        let mut guard = self
+            .outbound_targets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = normalized;
+    }
+
+    pub fn outbound_targets(&self) -> Vec<String> {
+        let guard = self
+            .outbound_targets
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<String> = guard.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// Evaluates the reciprocal-control and self-connection loop guard for an inbound
+    /// desktop-screen session (`Control` or `View`). `File` and `Terminal` sessions
+    /// and legacy/web/mobile controllers omitting `host_fingerprint` are always allowed.
+    fn check_loop_guard(
+        &self,
+        client_info: &HelloClientInfo,
+        mode: SessionMode,
+    ) -> Option<AuthFailReason> {
+        if !mode.is_desktop_screen() {
+            return None;
+        }
+        let peer_host_fp = client_info.normalized_host_fingerprint()?;
+        if peer_host_fp == self.fingerprint.to_ascii_lowercase() {
+            return Some(effective_loop_guard_fail_reason(
+                AuthFailReason::SelfConnection,
+                client_info,
+            ));
+        }
+        let outbound = self
+            .outbound_targets
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if outbound.contains(&peer_host_fp) {
+            return Some(effective_loop_guard_fail_reason(
+                AuthFailReason::ReciprocalControl,
+                client_info,
+            ));
+        }
+        None
+    }
+
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_rx.clone()
     }
@@ -514,6 +573,103 @@ impl SharedHostState {
             .unwrap_or_else(|e| e.into_inner());
         let active = !self.is_shutting_down() && self.has_active_desktop_sessions();
         self.screen_lock.set_session_keep_awake(active);
+    }
+
+    /// Atomically verifies the reciprocal-control / self-connection loop guard while
+    /// holding `outbound_targets` and `sessions` locks together, then inserts the
+    /// authenticated session record if allowed.
+    #[allow(clippy::too_many_arguments)]
+    fn try_upsert_authenticated_session_record(
+        &self,
+        summary: ActiveHostSession,
+        ctrl_tx: mpsc::UnboundedSender<CtrlOutboundItem>,
+        kick_tx: watch::Sender<bool>,
+        permissions: Permissions,
+        active_display_id: String,
+        wants_virtual_display: bool,
+        control_lock_update: Option<bool>,
+        viewport: Option<ClientViewport>,
+        auth_kind: SessionAuthKind,
+        unattended_curtain_activated: bool,
+        local_emergency_exit_triggered: bool,
+    ) -> Result<(), AuthFailReason> {
+        let active_display_is_virtual =
+            is_display_id_virtual(&self.cached_displays(), &active_display_id);
+        let (snapshot, became_clipboard_active, recorded_initial_lock) = {
+            let outbound = self
+                .outbound_targets
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if summary.mode.is_desktop_screen() {
+                if let Some(peer_host_fp) = summary.controller.normalized_host_fingerprint() {
+                    if peer_host_fp == self.fingerprint.to_ascii_lowercase() {
+                        return Err(effective_loop_guard_fail_reason(
+                            AuthFailReason::SelfConnection,
+                            &summary.controller,
+                        ));
+                    }
+                    if outbound.contains(&peer_host_fp) {
+                        return Err(effective_loop_guard_fail_reason(
+                            AuthFailReason::ReciprocalControl,
+                            &summary.controller,
+                        ));
+                    }
+                }
+            }
+            let had_clip = guard
+                .values()
+                .any(|r| r.authenticated && r.permissions.clipboard);
+            let had_control = guard.values().any(|r| {
+                r.authenticated
+                    && r.summary.mode == SessionMode::Control
+                    && r.permissions.control
+            });
+            let is_control_now = summary.mode == SessionMode::Control && permissions.control;
+            guard.insert(
+                summary.session_id.clone(),
+                LiveSessionRecord {
+                    summary,
+                    ctrl_tx,
+                    kick_tx,
+                    explicit_disconnect: false,
+                    authenticated: true,
+                    permissions,
+                    active_display_id,
+                    active_display_is_virtual,
+                    wants_virtual_display,
+                    viewport,
+                    auth_kind,
+                    unattended_curtain_activated,
+                    local_emergency_exit_triggered,
+                },
+            );
+            let has_clip_now = guard
+                .values()
+                .any(|r| r.authenticated && r.permissions.clipboard);
+            let initial_lock = if is_control_now {
+                match control_lock_update {
+                    Some(true) => Some(true),
+                    Some(false) if !had_control => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (
+                guard.values().map(|r| r.summary.clone()).collect(),
+                !had_clip && has_clip_now,
+                initial_lock,
+            )
+        };
+        if let Some(locked) = recorded_initial_lock {
+            self.was_locked_on_connect.store(locked, Ordering::Release);
+        }
+        if became_clipboard_active && self.is_clipboard_sync_enabled() {
+            self.clipboard.sync_baseline();
+        }
+        self.emit_event(HostRuntimeEvent::SessionsChanged { sessions: snapshot });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1335,6 +1491,7 @@ pub(crate) fn start_host_server(
         fake_capture: config.fake_capture,
         fake_snug_companion,
         simulated_text_focus: RwLock::new(None),
+        outbound_targets: RwLock::new(HashSet::new()),
         sessions: Mutex::new(BTreeMap::new()),
         events_tx,
         shutdown_once: AtomicBool::new(false),
@@ -2387,6 +2544,20 @@ enum SessionEndKind {
     Drop,
 }
 
+fn effective_loop_guard_fail_reason(
+    reason: AuthFailReason,
+    client_info: &HelloClientInfo,
+) -> AuthFailReason {
+    // Older clients strictly whitelist AuthFailReason in guards.ts and drop unknown
+    // variants (causing timeout hangs). Only emit new guard variants when the client
+    // proved support by supplying a valid `hostFingerprint` in CtlHello.
+    if client_info.normalized_host_fingerprint().is_some() {
+        reason
+    } else {
+        AuthFailReason::Rejected
+    }
+}
+
 fn send_auth_error(
     out_tx: &mpsc::UnboundedSender<CtrlOutboundItem>,
     reason: AuthFailReason,
@@ -2428,6 +2599,10 @@ where
     S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let peer_ip: IpAddr = peer_addr.ip();
+    if let Some(reason) = state.check_loop_guard(client_info, mode) {
+        send_auth_error(out_tx, reason, false, None);
+        return AuthPhaseOutcome::Failed;
+    }
     let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut shutdown_rx = state.subscribe_shutdown();
 
@@ -2801,6 +2976,10 @@ async fn run_authenticated_session<S>(
 where
     S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
+    if let Some(reason) = state.check_loop_guard(&client_info, mode) {
+        send_auth_error(ctrl_tx, reason, false, None);
+        return SessionEndKind::Explicit;
+    }
     let permissions = clamp_permissions_for_mode(permissions, mode);
     let is_control = mode == SessionMode::Control && permissions.control;
     let initial_viewport = if is_control {
@@ -3014,7 +3193,7 @@ where
         false
     };
 
-    state.upsert_session_record(
+    if let Err(reason) = state.try_upsert_authenticated_session_record(
         ActiveHostSession {
             session_id: session_id.to_string(),
             controller: client_info,
@@ -3025,7 +3204,6 @@ where
         },
         ctrl_tx.clone(),
         kick_tx.clone(),
-        true,
         permissions,
         observed_display_id,
         initial_wants_virtual_display,
@@ -3034,7 +3212,10 @@ where
         auth_kind,
         unattended_curtain_activated,
         local_emergency_exit_triggered,
-    );
+    ) {
+        send_auth_error(ctrl_tx, reason, false, None);
+        return SessionEndKind::Explicit;
+    }
     if is_control {
         state.preempt_other_control_sessions(session_id, superseded_session_id.as_deref());
     }
@@ -10320,6 +10501,7 @@ mod tests {
                     id: "c-dock".to_string(),
                     name: "iPhone".to_string(),
                     platform: Platform::Ios,
+                    host_fingerprint: None,
                 },
                 remote_addr: "127.0.0.1:50000".to_string(),
                 mode: SessionMode::Control,
@@ -10413,6 +10595,7 @@ mod tests {
                     id: "c-swap".to_string(),
                     name: "iPhone".to_string(),
                     platform: Platform::Ios,
+                    host_fingerprint: None,
                 },
                 remote_addr: "127.0.0.1:50001".to_string(),
                 mode: SessionMode::Control,
@@ -10511,6 +10694,7 @@ mod tests {
                     id: "c-retry".to_string(),
                     name: "iPhone".to_string(),
                     platform: Platform::Ios,
+                    host_fingerprint: None,
                 },
                 remote_addr: "127.0.0.1:50002".to_string(),
                 mode: SessionMode::Control,
@@ -11138,6 +11322,7 @@ mod tests {
                     id: "c-wake".to_string(),
                     name: "test-client".to_string(),
                     platform: Platform::Ios,
+                    host_fingerprint: None,
                 },
                 remote_addr: "127.0.0.1:0".to_string(),
                 mode: SessionMode::Control,

@@ -1369,6 +1369,11 @@
   color: var(--iwr-success);
 }
 
+.iwr-tag--warn {
+  background: var(--iwr-danger-soft);
+  color: var(--iwr-danger);
+}
+
 .iwr-mono {
   font-family: var(--iwr-mono);
 }
