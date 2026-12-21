@@ -541,16 +541,26 @@ export function decodeH264VideoPayload(buf: Uint8Array): H264VideoPayload {
   if (!startsWith4 && !startsWith3) {
     throw new Error("H.264 payload must begin with Annex-B start code");
   }
-  const nalTypes = scanAnnexBNalTypes(annexB);
-  if (nalTypes.length === 0 || nalTypes.includes(0)) {
-    throw new Error("H.264 payload contains no valid Annex-B NAL units");
-  }
   if ((flags & H264_FLAG_KEYFRAME) !== 0) {
+    const nalTypes = scanAnnexBNalTypes(annexB);
+    if (nalTypes.length === 0 || nalTypes.includes(0)) {
+      throw new Error("H.264 payload contains no valid Annex-B NAL units");
+    }
     const spsPos = nalTypes.indexOf(7);
     const ppsPos = nalTypes.indexOf(8);
     const idrPos = nalTypes.indexOf(5);
     if (spsPos < 0 || ppsPos < 0 || idrPos < 0 || spsPos >= idrPos || ppsPos >= idrPos) {
       throw new Error("H.264 keyframe must include SPS and PPS before IDR");
+    }
+  } else {
+    // Cheap O(1) framing check for delta frames (avoid scanning every payload byte at 120 FPS).
+    const nalHeaderOffset = startsWith4 ? 4 : 3;
+    if (annexB.byteLength <= nalHeaderOffset) {
+      throw new Error("H.264 payload contains no valid Annex-B NAL units");
+    }
+    const firstNalType = (annexB[nalHeaderOffset] ?? 0) & 0x1f;
+    if (firstNalType === 0) {
+      throw new Error("H.264 payload contains no valid Annex-B NAL units");
     }
   }
   return { flags, annexB };

@@ -148,7 +148,7 @@ type IwrHapticsPluginLike = {
 };
 
 type IwrAudioPluginLike = {
-  enqueue?: (opts: { pcm16: string; frames: number; sampleRate: number }) => Promise<void>;
+  enqueue?: (opts: { pcm16: string; frames: number; sampleRate: number }) => Promise<void> | void;
   stop?: () => Promise<void>;
 };
 
@@ -425,11 +425,19 @@ export function createCapacitorAdapter(opts: CapacitorAdapterOptions): BrowserAd
     readFallbackState: readDomPeripheralState,
     subscribeFallbackState: subscribeDomPeripheralState,
   });
+  const MAX_NATIVE_AUDIO_INFLIGHT = 6;
+  const AUDIO_BURST_MAX_TOKENS = 6;
   let audioPcmScratch = new Int16Array(0);
   let nativeAudioFailed = false;
+  let audioInFlightPromises = 0;
+  let audioBurstTokens = AUDIO_BURST_MAX_TOKENS;
+  let audioBurstLastRefillMs = 0;
 
   const stopNativeAudio = () => {
     nativeAudioFailed = false;
+    audioInFlightPromises = 0;
+    audioBurstTokens = AUDIO_BURST_MAX_TOKENS;
+    audioBurstLastRefillMs = 0;
     if (isNativeMobile && typeof audioPlugin?.stop === "function") {
       void audioPlugin.stop().catch(() => {
         /* ignore native audio stop failures */
@@ -969,6 +977,29 @@ export function createCapacitorAdapter(opts: CapacitorAdapterOptions): BrowserAd
       if (frames <= 0 || frame.sampleRate <= 0 || frame.left.length < frames) {
         return false;
       }
+      // Safe overload backpressure: drop excess packets when native audio bridge falls behind.
+      if (audioInFlightPromises >= MAX_NATIVE_AUDIO_INFLIGHT) {
+        return true;
+      }
+      const now =
+        typeof performance !== "undefined" && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now();
+      const frameDurationMs = Math.max(1, (frames / frame.sampleRate) * 1000);
+      if (audioBurstLastRefillMs === 0) {
+        audioBurstLastRefillMs = now;
+      } else if (now > audioBurstLastRefillMs) {
+        const refill = (now - audioBurstLastRefillMs) / frameDurationMs;
+        if (refill >= 0.01) {
+          audioBurstTokens = Math.min(AUDIO_BURST_MAX_TOKENS, audioBurstTokens + refill);
+          audioBurstLastRefillMs = now;
+        }
+      }
+      if (audioBurstTokens < 1) {
+        return true;
+      }
+      audioBurstTokens -= 1;
+
       const neededSamples = frames * 2;
       if (audioPcmScratch.length < neededSamples) {
         audioPcmScratch = new Int16Array(neededSamples);
@@ -984,13 +1015,21 @@ export function createCapacitorAdapter(opts: CapacitorAdapterOptions): BrowserAd
       const byteView = new Uint8Array(audioPcmScratch.buffer, audioPcmScratch.byteOffset, neededSamples * 2);
       const pcm16 = encodeUint8ToBase64(byteView);
       try {
-        void Promise.resolve(
-          audioPlugin.enqueue({ pcm16, frames, sampleRate: frame.sampleRate }),
-        ).catch((err) => {
-          if (isNativeBridgeRejection(err)) {
-            nativeAudioFailed = true;
-          }
-        });
+        const res = audioPlugin.enqueue({ pcm16, frames, sampleRate: frame.sampleRate });
+        if (res && typeof (res as Promise<unknown>).then === "function") {
+          audioInFlightPromises += 1;
+          void (res as Promise<unknown>).then(
+            () => {
+              audioInFlightPromises = Math.max(0, audioInFlightPromises - 1);
+            },
+            (err) => {
+              audioInFlightPromises = Math.max(0, audioInFlightPromises - 1);
+              if (isNativeBridgeRejection(err)) {
+                nativeAudioFailed = true;
+              }
+            },
+          );
+        }
       } catch (err) {
         if (!isNativeBridgeRejection(err)) throw err;
         nativeAudioFailed = true;

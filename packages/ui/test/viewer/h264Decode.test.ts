@@ -207,7 +207,14 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
     expect(acks).toContain(1);
     expect(MockVideoDecoder.instances).toHaveLength(0);
 
-    // Keyframe + delta decode in strict arrival order, paint to 2D canvas, and close every VideoFrame
+    // Keyframe + delta decode in strict arrival order, coalesce paint into rAF, and close every VideoFrame
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
+
     pipeline.enqueue(mkFrame(2, true), true);
     pipeline.enqueue(mkFrame(3, false), true);
     await flushMicrotasks();
@@ -216,19 +223,28 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
     const dec = MockVideoDecoder.instances[0]!;
     expect(dec.configuredWith[0]?.codec).toBe("avc1.42c01f");
     expect(dec.decodedChunks.map((c) => c.type)).toEqual(["key", "delta"]);
-    expect(drawImage).toHaveBeenCalledTimes(2);
+    // Frame 2 was superseded before rAF painted -> closed immediately; frame 3 waits for rAF
+    expect(dec.emittedFrames[0]?.closed).toBe(true);
+    expect(dec.emittedFrames[1]?.closed).toBe(false);
+    expect(drawImage).toHaveBeenCalledTimes(0);
+
+    // Flushing rAF paints the latest frame once and closes it
+    while (rafCallbacks.length > 0) rafCallbacks.shift()!(16);
+    expect(drawImage).toHaveBeenCalledTimes(1);
     expect(firstFrameCount).toBe(1);
     expect(dims).toEqual([{ width: 1280, height: 720 }]);
     expect(dec.emittedFrames.every((f) => f.closed)).toBe(true);
 
-    // If canvas drawImage throws, VideoFrame.close() MUST still execute in finally!
+    // If canvas drawImage throws inside rAF, VideoFrame.close() MUST still execute in finally!
     drawImage.mockImplementationOnce(() => {
       throw new Error("simulated canvas GPU fault");
     });
+    const drawErrors: unknown[] = [];
     const decoderUnit = createH264CanvasDecoder({
       onDecodedFrame: ({ videoFrame }) => {
         fakeCtx.drawImage(videoFrame, 0, 0);
       },
+      onError: (err) => drawErrors.push(err),
     });
     let settled = false;
     decoderUnit.enqueue({
@@ -242,14 +258,12 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
         settled = true;
       },
     });
-    await expect(
-      (async () => {
-        await flushMicrotasks();
-      })(),
-    ).resolves.toBeUndefined();
+    await flushMicrotasks();
+    while (rafCallbacks.length > 0) rafCallbacks.shift()!(32);
     const unitDec = MockVideoDecoder.instances[1]!;
     expect(unitDec.emittedFrames[0]?.closed).toBe(true);
     expect(settled).toBe(true);
+    expect(drawErrors).toHaveLength(1);
 
     decoderUnit.dispose();
     pipeline.dispose();
@@ -258,6 +272,15 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
   it("resets decoder on resolution change or error, ignores stale async callbacks while still closing stale VideoFrames", async () => {
     installWebCodecsMock();
     MockVideoDecoder.autoEmitOutput = false;
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
+    const flushRaf = () => {
+      while (rafCallbacks.length > 0) rafCallbacks.shift()!(16);
+    };
 
     const decodedSeqs: number[] = [];
     const errors: unknown[] = [];
@@ -293,6 +316,8 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
       startedAt: 16,
       onSettled: () => settledSeqs.push(2),
     });
+    await flushMicrotasks();
+    flushRaf();
     decoder.enqueue({
       seq: 3,
       width: 640,
@@ -303,6 +328,7 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
       onSettled: () => settledSeqs.push(3),
     });
     await flushMicrotasks();
+    flushRaf();
 
     expect(firstInstance.state).toBe("closed");
     expect(settledSeqs).toEqual([1, 2, 3]);
@@ -342,6 +368,7 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
       onSettled: () => settledSeqs.push(5),
     });
     await flushMicrotasks();
+    flushRaf();
 
     expect(decodedSeqs).toEqual([2, 3, 5]);
     expect(settledSeqs).toEqual([1, 2, 3, 4, 5]);
@@ -530,5 +557,174 @@ describe("WebCodecs H.264 Annex-B parser, decoder lifecycle & videoPipeline inte
     expect(settledSeqs).toEqual([1, 2, 3, 4]);
 
     decoder.dispose();
+  });
+
+  it("includes synchronous opChain backlog in pendingCount during delayed isConfigSupported, bounds queue depth, and avoids premature fast-ACK", async () => {
+    installWebCodecsMock();
+    let releaseConfigProbe!: () => void;
+    const configGate = new Promise<void>((resolve) => {
+      releaseConfigProbe = resolve;
+    });
+    MockVideoDecoder.isConfigSupportedImpl = async (cfg) => {
+      await configGate;
+      return { supported: true, config: cfg };
+    };
+
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+
+    const settled: number[] = [];
+    let dropped = 0;
+    const decoder = createH264CanvasDecoder({
+      onDecodedFrame: () => {},
+      onDroppedFrame: () => {
+        dropped += 1;
+      },
+    });
+
+    // Enqueue 30 frames (1 keyframe + 29 deltas) while resolveSupportedH264Config is pending:
+    // - pendingCount() immediately reflects opChain backlog (closing the old 0-count blind spot)
+    // - queue depth stays bounded at MAX_OP_CHAIN_QUEUE (12) by dropping excess deltas immediately
+    for (let seq = 1; seq <= 30; seq++) {
+      decoder.enqueue({
+        seq,
+        width: 2420,
+        height: 1668,
+        flags: seq === 1 ? H264_FLAG_KEYFRAME : 0,
+        bytes: seq === 1 ? makeKeyAnnexB() : makeDeltaAnnexB(),
+        startedAt: seq * 8,
+        onSettled: () => settled.push(seq),
+      });
+    }
+
+    expect(decoder.pendingCount()).toBe(12);
+    expect(dropped).toBe(18);
+    // The 12 queued frames must NOT be prematurely settled before decode+paint!
+    expect(settled.length).toBe(18);
+    expect(settled.includes(1)).toBe(false);
+
+    releaseConfigProbe();
+    await flushMicrotasks(80);
+    while (rafCallbacks.length > 0) rafCallbacks.shift()!(16);
+    expect(settled.length).toBe(30);
+    expect(decoder.pendingCount()).toBe(0);
+    decoder.dispose();
+  });
+
+  it("coalesces 5 VideoFrames in one vsync into a single rAF paint, immediately closes superseded frames, and never leaks on dispose", async () => {
+    installWebCodecsMock();
+    const rafCallbacks: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    let nextRafId = 1;
+    vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+      const id = nextRafId++;
+      rafCallbacks.push({ id, cb });
+      return id;
+    });
+    const cancelSpy = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation((id) => {
+      const idx = rafCallbacks.findIndex((item) => item.id === id);
+      if (idx >= 0) rafCallbacks.splice(idx, 1);
+    });
+
+    const drawImage = vi.fn();
+    const canvas = document.createElement("canvas");
+    vi.spyOn(canvas, "getContext").mockReturnValue({
+      imageSmoothingEnabled: false,
+      drawImage,
+    } as unknown as CanvasRenderingContext2D);
+
+    const acks: number[] = [];
+    const pipeline = createVideoPipeline({
+      getCanvas: () => canvas,
+      ackFrame: (seq) => acks.push(seq),
+      onDimensions: () => {},
+      onFirstFrame: () => {},
+    });
+
+    for (let seq = 1; seq <= 5; seq++) {
+      pipeline.enqueue(
+        {
+          codec: "h264",
+          seq,
+          width: 1920,
+          height: 1080,
+          timestampMs: seq * 8,
+          flags: seq === 1 ? H264_FLAG_KEYFRAME : 0,
+          bytes: seq === 1 ? makeKeyAnnexB() : makeDeltaAnnexB(),
+        },
+        true,
+      );
+    }
+    await flushMicrotasks(20);
+
+    const dec = MockVideoDecoder.instances[0]!;
+    expect(dec.emittedFrames).toHaveLength(5);
+    // Frames 1..4 superseded before vsync -> immediately closed and ACKed; frame 5 waiting for rAF
+    expect(dec.emittedFrames.slice(0, 4).every((f) => f.closed)).toBe(true);
+    expect(dec.emittedFrames[4]?.closed).toBe(false);
+    expect(drawImage).toHaveBeenCalledTimes(0);
+    expect(acks).toEqual([1, 2, 3, 4]);
+
+    // Single rAF fires -> draws only frame 5, closes it, and ACKs seq 5
+    expect(rafCallbacks).toHaveLength(1);
+    rafCallbacks.shift()!.cb(16);
+    expect(drawImage).toHaveBeenCalledTimes(1);
+    expect(dec.emittedFrames[4]?.closed).toBe(true);
+    expect(acks).toEqual([1, 2, 3, 4, 5]);
+
+    // Enqueue frame 6 and dispose before rAF fires -> cancels rAF and closes frame 6 with zero leak
+    pipeline.enqueue(
+      {
+        codec: "h264",
+        seq: 6,
+        width: 1920,
+        height: 1080,
+        timestampMs: 48,
+        flags: 0,
+        bytes: makeDeltaAnnexB(),
+      },
+      true,
+    );
+    await flushMicrotasks(10);
+    expect(dec.emittedFrames[5]?.closed).toBe(false);
+    pipeline.dispose();
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(dec.emittedFrames[5]?.closed).toBe(true);
+    expect(acks).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it("does not trigger decode-stall fallback when only deltas arrive without a valid keyframe fed to VideoDecoder", async () => {
+    vi.useFakeTimers();
+    try {
+      installWebCodecsMock();
+      MockVideoDecoder.autoEmitOutput = false;
+      const fallbackReasons: string[] = [];
+      const decoder = createH264CanvasDecoder({
+        onDecodedFrame: () => {},
+        onFallback: (reason) => fallbackReasons.push(reason),
+        stallTimeoutMs: 100,
+      });
+
+      for (let seq = 1; seq <= 4; seq++) {
+        decoder.enqueue({
+          seq,
+          width: 1920,
+          height: 1080,
+          flags: 0,
+          bytes: makeDeltaAnnexB(),
+          startedAt: seq * 16,
+          onSettled: () => {},
+        });
+      }
+      await flushMicrotasks(10);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(fallbackReasons).toEqual([]);
+      expect(MockVideoDecoder.instances).toHaveLength(0);
+      decoder.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

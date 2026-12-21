@@ -8,7 +8,7 @@ use iwr_protocol::{
     VIDEO_CODEC_TILED,
 };
 
-use crate::tile_pool::{encode_tile_tasks, push_rect_with_strips, TileEncodeTask};
+use crate::tile_pool::{encode_tile_tasks, push_rect_with_strips_capped, TileEncodeTask};
 use crate::RawRgbaFrame;
 
 pub use crate::jpeg::encode_subrect_jpeg;
@@ -354,6 +354,7 @@ pub struct TiledStreamEncoder {
     pixel_rects_scratch: Vec<(u32, u32, u32, u32)>,
     rect_tasks_scratch: Vec<TileEncodeTask>,
     last_task_count: usize,
+    max_strips_per_rect: Option<usize>,
 }
 
 impl Default for TiledStreamEncoder {
@@ -378,7 +379,12 @@ impl TiledStreamEncoder {
             pixel_rects_scratch: Vec::new(),
             rect_tasks_scratch: Vec::new(),
             last_task_count: 0,
+            max_strips_per_rect: None,
         }
+    }
+
+    pub fn set_max_strips_per_rect(&mut self, max_strips: Option<usize>) {
+        self.max_strips_per_rect = max_strips.map(|n| n.max(1));
     }
 
     pub fn last_task_count(&self) -> usize {
@@ -523,7 +529,15 @@ impl TiledStreamEncoder {
         self.tasks_scratch.clear();
         for gr in grid_rects {
             let (rx, ry, rw, rh) = grid_rect_to_pixels(gr, frame.width, frame.height);
-            push_rect_with_strips(&mut self.tasks_scratch, rx, ry, rw, rh, VIDEO_CODEC_PNG);
+            push_rect_with_strips_capped(
+                &mut self.tasks_scratch,
+                rx,
+                ry,
+                rw,
+                rh,
+                VIDEO_CODEC_PNG,
+                self.max_strips_per_rect,
+            );
         }
         if self.tasks_scratch.len() > MAX_TILED_VIDEO_RECTS {
             self.tasks_scratch.truncate(MAX_TILED_VIDEO_RECTS);
@@ -606,13 +620,14 @@ impl TiledStreamEncoder {
             self.settle_mask.resize(total_tiles, false);
 
             self.tasks_scratch.clear();
-            push_rect_with_strips(
+            push_rect_with_strips_capped(
                 &mut self.tasks_scratch,
                 0,
                 0,
                 frame.width,
                 frame.height,
                 codec,
+                self.max_strips_per_rect,
             );
             self.last_task_count = self.tasks_scratch.len();
             let keyframe_jpeg_quality = if total_pixels > HIGH_MEGAPIXEL_THRESHOLD {
@@ -687,17 +702,26 @@ impl TiledStreamEncoder {
 
             self.tasks_scratch.clear();
             for &(rx, ry, rw, rh) in &self.pixel_rects_scratch {
-                push_rect_with_strips(&mut self.tasks_scratch, rx, ry, rw, rh, VIDEO_CODEC_JPEG);
+                push_rect_with_strips_capped(
+                    &mut self.tasks_scratch,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    VIDEO_CODEC_JPEG,
+                    self.max_strips_per_rect,
+                );
             }
             if self.tasks_scratch.len() > MAX_TILED_VIDEO_RECTS {
                 self.tasks_scratch.clear();
-                push_rect_with_strips(
+                push_rect_with_strips_capped(
                     &mut self.tasks_scratch,
                     0,
                     0,
                     frame.width,
                     frame.height,
                     VIDEO_CODEC_JPEG,
+                    self.max_strips_per_rect,
                 );
                 dirty_pixels = u64::from(frame.width) * u64::from(frame.height);
             }
@@ -766,13 +790,14 @@ impl TiledStreamEncoder {
                     for gr in settle_rects {
                         let (rx, ry, rw, rh) = grid_rect_to_pixels(gr, frame.width, frame.height);
                         self.rect_tasks_scratch.clear();
-                        push_rect_with_strips(
+                        push_rect_with_strips_capped(
                             &mut self.rect_tasks_scratch,
                             rx,
                             ry,
                             rw,
                             rh,
                             VIDEO_CODEC_PNG,
+                            self.max_strips_per_rect,
                         );
                         if self.tasks_scratch.len() + self.rect_tasks_scratch.len()
                             > MAX_TILED_VIDEO_RECTS

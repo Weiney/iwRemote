@@ -113,7 +113,7 @@ describe("videoDecode & adaptive videoPipeline", () => {
     expect(createSpy).toHaveBeenCalledTimes(5);
   });
 
-  it("acks tiled frames at decode start when queued <= fastAckWatermark, defers when backed up or maxInflight < 4, and acks settle frames on receipt", async () => {
+  it("acks tiled frames after decode+paint (no premature pre-decode Fast-ACK), keeps settle behind queued motion frames, and sets lookahead=0 on mobile/WebKit", async () => {
     const ackedAtDecodeStart: number[][] = [];
     const ackedAtDraw: number[][] = [];
     const acked: number[] = [];
@@ -137,8 +137,8 @@ describe("videoDecode & adaptive videoPipeline", () => {
       return { width: 64, height: 64, close: vi.fn() };
     });
 
-    // 1. maxInflight = 8 (fastAckWatermark = 4), single frame -> acked AT DECODE START (before createImageBitmap resolves & before drawImage)
-    const fastPipeline = createVideoPipeline({
+    // 1. Even with maxInflight = 8, frame 1 is NOT prematurely ACKed before decode+paint completes
+    const truthfulPipeline = createVideoPipeline({
       getCanvas: () => canvas,
       ackFrame: (seq) => acked.push(seq),
       onDimensions: () => {},
@@ -148,20 +148,15 @@ describe("videoDecode & adaptive videoPipeline", () => {
     manualGate = new Promise<void>((r) => {
       resolveManualDecode = r;
     });
-    fastPipeline.enqueue(makeTiledFrame(1, { isKeyframe: true }), true);
-    // ACK fires synchronously when decode starts, before createImageBitmap resolves!
-    expect(acked).toEqual([1]);
-    expect(ackedAtDecodeStart).toEqual([[1]]);
+    truthfulPipeline.enqueue(makeTiledFrame(1, { isKeyframe: true }), true);
+    expect(acked).toEqual([]);
+    expect(ackedAtDecodeStart).toEqual([[]]);
     resolveManualDecode();
-    await vi.waitFor(() => expect(ackedAtDraw).toEqual([[1]]));
-    fastPipeline.dispose();
+    await vi.waitFor(() => expect(acked).toEqual([1]));
+    expect(ackedAtDraw).toEqual([[]]);
+    truthfulPipeline.dispose();
 
-    // 2. Bounded lookahead (TILED_DECODE_LOOKAHEAD = 1) + Backed-up queue (> fastAckWatermark = 3 for maxInflight = 6):
-    //    - Frame 10 starts decoding (head) -> 0 waiting -> acks at decode start.
-    //    - Frame 11 starts decoding (lookahead 1) -> 0 waiting -> acks at decode start.
-    //    - Frames 12..16 stay in wait queue (decode NOT started yet -> bounded at 2 concurrent decodes).
-    //    - When 10 finishes, 12 starts lookahead decode with 4 frames (13..16) waiting (> 3) -> 12 defers ack until AFTER drawImage!
-    //    - When 11 finishes, 13 starts lookahead decode with 3 frames (14..16) waiting (<= 3) -> 13 acks at decode start!
+    // 2. Desktop lookahead = 1 (bounded at 2 concurrent decodes), truthful post-paint ACKs
     acked.length = 0;
     ackedAtDecodeStart.length = 0;
     ackedAtDraw.length = 0;
@@ -175,48 +170,59 @@ describe("videoDecode & adaptive videoPipeline", () => {
     );
     (globalThis as { createImageBitmap?: unknown }).createImageBitmap = createSpy;
 
-    const backedPipeline = createVideoPipeline({
+    const desktopPipeline = createVideoPipeline({
       getCanvas: () => canvas,
       ackFrame: (seq) => acked.push(seq),
       onDimensions: () => {},
       onFirstFrame: () => {},
       maxInflight: 6,
+      isMobile: false,
     });
-    for (let seq = 10; seq <= 16; seq++) {
-      backedPipeline.enqueue(makeTiledFrame(seq, { isKeyframe: seq === 10 }), true);
+    for (let seq = 10; seq <= 14; seq++) {
+      desktopPipeline.enqueue(makeTiledFrame(seq, { isKeyframe: seq === 10 }), true);
     }
-    // Bounded overlap: only head (10) + lookahead 1 (11) started decoding concurrently
     expect(createSpy).toHaveBeenCalledTimes(2);
-    expect(acked).toEqual([10, 11]);
+    expect(acked).toEqual([]);
 
-    // Release head (10): 10 paints, 11 drains, 12 starts lookahead decode with 4 waiting (> 3) -> 12 NOT fast-acked!
-    gates.shift()!();
-    await vi.waitFor(() => expect(createSpy).toHaveBeenCalledTimes(3));
-    expect(ackedAtDecodeStart[2]).toEqual([10, 11]);
-
-    // Release remaining frames one by one
-    while (gates.length > 0 || acked.length < 7) {
-      if (gates.length > 0) {
-        gates.shift()!();
-      }
+    while (gates.length > 0 || acked.length < 5) {
+      if (gates.length > 0) gates.shift()!();
       await Promise.resolve();
     }
-    await vi.waitFor(() => expect(acked).toEqual([10, 11, 12, 13, 14, 15, 16]));
-    // Frame 12 (draw index 2) had 4 waiting (> 3) when decode started, so ack happened AFTER drawImage
-    expect(ackedAtDraw[2]).toEqual([10, 11]);
-    // Frame 13 (draw index 3) caught up once frame 12 acked and waiting dropped to 3 (<= 3),
-    // and lookahead frame 14 also started decoding and acked before 13 painted
-    expect(ackedAtDraw[3]).toEqual([10, 11, 12, 13, 14]);
-    // Frame 14 (decode index 4) had 2 waiting (<= 3) with no unacked ahead, so ack happened AT decode start;
-    // by the time 14 draws, lookahead frame 15 has also started decoding and fast-acked
-    expect(ackedAtDecodeStart[4]).toEqual([10, 11, 12, 13, 14]);
-    expect(ackedAtDraw[4]).toEqual([10, 11, 12, 13, 14, 15]);
-    expect(new Set(acked).size).toBe(7);
-    backedPipeline.dispose();
+    await vi.waitFor(() => expect(acked).toEqual([10, 11, 12, 13, 14]));
+    expect(new Set(acked).size).toBe(5);
+    desktopPipeline.dispose();
 
-    // Restore default mock for remaining sub-cases
+    // 3. Mobile / WebKit forces tiledDecodeLookahead = 0 (at most 1 tiled frame decoding at a time)
+    createSpy.mockClear();
+    gates.length = 0;
+    acked.length = 0;
+    const mobilePipeline = createVideoPipeline({
+      getCanvas: () => canvas,
+      ackFrame: (seq) => acked.push(seq),
+      onDimensions: () => {},
+      onFirstFrame: () => {},
+      maxInflight: 8,
+      isMobile: true,
+    });
+    mobilePipeline.enqueue(makeTiledFrame(40, { isKeyframe: true }), true);
+    mobilePipeline.enqueue(makeTiledFrame(41), true);
+    mobilePipeline.enqueue(makeTiledFrame(42), true);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    gates.shift()!();
+    await vi.waitFor(() => expect(createSpy).toHaveBeenCalledTimes(2));
+    expect(acked).toEqual([40]);
+    while (gates.length > 0 || acked.length < 3) {
+      if (gates.length > 0) gates.shift()!();
+      await Promise.resolve();
+    }
+    await vi.waitFor(() => expect(acked).toEqual([40, 41, 42]));
+    mobilePipeline.dispose();
+
+    // 4. Lossless-settle frame MUST NOT prematurely ACK while earlier motion frames are queued/decoding;
+    //    when queue is idle, settle frame still ACKs immediately on receipt without double-ACK.
+    acked.length = 0;
+    ackedAtDraw.length = 0;
     (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn().mockImplementation(async () => {
-      ackedAtDecodeStart.push([...acked]);
       if (manualGate) {
         const g = manualGate;
         manualGate = null;
@@ -224,10 +230,6 @@ describe("videoDecode & adaptive videoPipeline", () => {
       }
       return { width: 64, height: 64, close: vi.fn() };
     });
-
-    // 3. Lossless-settle frame is ACKed immediately on receipt even while queued behind a slow frame, and never double-acked
-    acked.length = 0;
-    ackedAtDraw.length = 0;
     manualGate = new Promise<void>((r) => {
       resolveManualDecode = r;
     });
@@ -240,32 +242,48 @@ describe("videoDecode & adaptive videoPipeline", () => {
     });
     settlePipeline.enqueue(makeTiledFrame(20, { isKeyframe: true }), true);
     settlePipeline.enqueue(makeTiledFrame(21, { isSettle: true, codec: "png" }), true);
-    // Frame 21 (settle) acked immediately on receipt while frame 20 is still decoding!
-    expect(acked).toEqual([20, 21]);
+    // Frame 21 MUST wait behind undecoded motion frame 20 so host cumulative fetch_max doesn't clear inflight_motion!
+    expect(acked).toEqual([]);
     resolveManualDecode();
-    await vi.waitFor(() => expect(ackedAtDraw).toHaveLength(2));
-    expect(acked).toEqual([20, 21]);
-    settlePipeline.dispose();
+    await vi.waitFor(() => expect(acked).toEqual([20, 21]));
+    expect(ackedAtDraw).toHaveLength(2);
 
-    // 4. maxInflight = 2 (< 4) -> always defers ack until after drawImage
-    acked.length = 0;
-    ackedAtDecodeStart.length = 0;
-    ackedAtDraw.length = 0;
-    const lowInflightPipeline = createVideoPipeline({
-      getCanvas: () => canvas,
-      ackFrame: (seq) => acked.push(seq),
-      onDimensions: () => {},
-      onFirstFrame: () => {},
-      maxInflight: 2,
+    // Now queue is idle -> next settle frame (22) ACKs immediately on receipt and never double-ACKs
+    manualGate = new Promise<void>((r) => {
+      resolveManualDecode = r;
     });
-    lowInflightPipeline.enqueue(makeTiledFrame(30, { isKeyframe: true }), true);
-    await vi.waitFor(() => expect(acked).toEqual([30]));
-    expect(ackedAtDecodeStart).toEqual([[]]);
-    expect(ackedAtDraw).toEqual([[]]);
-    lowInflightPipeline.dispose();
+    settlePipeline.enqueue(makeTiledFrame(22, { isSettle: true, codec: "png" }), true);
+    expect(acked).toEqual([20, 21, 22]);
+    resolveManualDecode();
+    await vi.waitFor(() => expect(ackedAtDraw).toHaveLength(3));
+    expect(acked).toEqual([20, 21, 22]);
+    settlePipeline.dispose();
   });
 
-  it("acks full JPEG/PNG frames at decode start under low queue, defers under high backlog, acks dropped/failed frames once, and counts paintedFrames", async () => {
+  it("omits desynchronized:true on iOS/iPadOS WebKit Canvas2D context acquisition", () => {
+    const origUa = navigator.userAgent;
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+      configurable: true,
+    });
+    try {
+      const fakeCtx = {
+        imageSmoothingEnabled: true,
+        drawImage: vi.fn(),
+      } as unknown as CanvasRenderingContext2D;
+      const canvas = document.createElement("canvas");
+      const getContextSpy = vi.spyOn(canvas, "getContext").mockReturnValue(fakeCtx);
+      expect(getCanvasContext2d(canvas)).toBe(fakeCtx);
+      expect(getContextSpy).toHaveBeenCalledWith("2d", { alpha: false });
+    } finally {
+      Object.defineProperty(navigator, "userAgent", {
+        value: origUa,
+        configurable: true,
+      });
+    }
+  });
+
+  it("acks full JPEG/PNG frames truthfully on settle/supersede, acks failed frames once, and counts paintedFrames", async () => {
     vi.useFakeTimers();
     try {
       const acked: number[] = [];
@@ -295,21 +313,20 @@ describe("videoDecode & adaptive videoPipeline", () => {
         onDimensions: () => {},
         onFirstFrame: () => {},
         onTelemetry: (t) => telemetrySnapshots.push(t),
-        maxInflight: 4, // fastAckWatermark = 2
+        maxInflight: 4,
       });
 
-      // Frames 1..3 have queuedBeforeThis = 0, 1, 2 (<= 2) -> acked at decode start
-      // Frame 4 has queuedBeforeThis = 3 (> 2) -> deferred until decode/paint finishes
+      // Frames 1..4 are NOT prematurely fast-acked before decode finishes
       for (let seq = 1; seq <= 4; seq++) {
         pipeline.enqueue(
           { codec: "jpeg", seq, width: 640, height: 360, timestampMs: seq * 16, bytes: new Uint8Array([seq]) },
           true,
         );
       }
-      expect(acked).toEqual([1, 2, 3]);
-      expect(ackedAtDecodeStart).toEqual([[1], [1, 2], [1, 2, 3], [1, 2, 3]]);
+      expect(acked).toEqual([]);
+      expect(ackedAtDecodeStart).toEqual([[], [], [], []]);
 
-      // Frame 5 pushes pendingFullEntries.size to 5 (> maxInflight=4), superseding frames 1..4 (marks skipDraw & acks frame 4 immediately)
+      // Frame 5 pushes pendingFullEntries.size to 5 (> maxInflight=4), superseding frames 1..4 (marks skipDraw & acks them immediately)
       pipeline.enqueue(
         { codec: "jpeg", seq: 5, width: 640, height: 360, timestampMs: 80, bytes: new Uint8Array([5]) },
         true,
@@ -337,7 +354,7 @@ describe("videoDecode & adaptive videoPipeline", () => {
         ackFrame: (seq) => acked.push(seq),
         onDimensions: () => {},
         onFirstFrame: () => {},
-        maxInflight: 2, // force defer path into finally
+        maxInflight: 2,
       });
       errPipeline.enqueue(
         { codec: "png", seq: 99, width: 640, height: 360, timestampMs: 100, bytes: new Uint8Array([0x89]) },

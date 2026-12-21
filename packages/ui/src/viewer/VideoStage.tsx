@@ -267,10 +267,45 @@ export function VideoStage({
     if (!peer) return;
 
     let cancelled = false;
-    let h264FallbackTriggered = false;
+    let h264FallbackActive = false;
+    let h264FallbackReason: string | null = null;
+    let h264RecoveryAttempts = 0;
+    let h264RecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastDimsKey = "";
+    const MAX_H264_RECOVERY_ATTEMPTS = 2;
+    const H264_RECOVERY_COOLDOWN_MS = 15_000;
+
+    const clearH264RecoveryTimer = () => {
+      if (h264RecoveryTimer !== null) {
+        clearTimeout(h264RecoveryTimer);
+        h264RecoveryTimer = null;
+      }
+    };
+
+    const attemptH264Recovery = () => {
+      clearH264RecoveryTimer();
+      if (
+        cancelled ||
+        !h264FallbackActive ||
+        h264RecoveryAttempts >= MAX_H264_RECOVERY_ATTEMPTS ||
+        !isWebCodecsH264Available() ||
+        typeof peer.setH264CodecEnabled !== "function"
+      ) {
+        return;
+      }
+      h264RecoveryAttempts += 1;
+      void probeH264DecoderSupport().then((supported) => {
+        if (cancelled || !h264FallbackActive || !supported) return;
+        h264FallbackActive = false;
+        h264FallbackReason = null;
+        pipelineRef.current?.resetH264Decoder();
+        peer.setH264CodecEnabled?.(true);
+      });
+    };
+
     if (isWebCodecsH264Available() && typeof peer.setH264CodecEnabled === "function") {
       void probeH264DecoderSupport().then((supported) => {
-        if (!cancelled && !h264FallbackTriggered) {
+        if (!cancelled && !h264FallbackActive) {
           peer.setH264CodecEnabled?.(supported);
         }
       });
@@ -278,6 +313,7 @@ export function VideoStage({
 
     const pipeline = createVideoPipeline({
       getCanvas: () => canvasRef.current,
+      isMobile: isMobileRef.current,
       ackFrame: (seq) => {
         if (!activeRef.current) {
           deferredAckSeqRef.current = Math.max(deferredAckSeqRef.current, seq);
@@ -286,11 +322,18 @@ export function VideoStage({
         peer.ackFrame(seq);
       },
       onDimensions: ({ width, height }) => {
+        const nextDimsKey = `${width}x${height}`;
+        const dimsChanged = lastDimsKey.length > 0 && lastDimsKey !== nextDimsKey;
+        lastDimsKey = nextDimsKey;
         sizeRef.current = { videoW: width, videoH: height };
         setIntrinsic((prev) =>
           prev.width === width && prev.height === height ? prev : { width, height },
         );
         streamDimsRef.current?.({ width, height });
+        // On display switch / resolution change, allow bounded H.264 re-probe even after earlier fallback.
+        if (dimsChanged && h264FallbackActive) {
+          attemptH264Recovery();
+        }
       },
       onFirstFrame: () => {
         hasRenderedFrameRef.current = true;
@@ -302,10 +345,22 @@ export function VideoStage({
       onTelemetry: (telemetry) => {
         renderTelemetryRef.current?.(telemetry);
       },
-      onH264Fallback: () => {
-        if (!cancelled && !h264FallbackTriggered) {
-          h264FallbackTriggered = true;
+      onH264Fallback: (reason) => {
+        if (!cancelled && !h264FallbackActive) {
+          h264FallbackActive = true;
+          h264FallbackReason = reason;
           peer.setH264CodecEnabled?.(false);
+          if (
+            (reason === "decode-stall" || reason === "decode-error") &&
+            h264RecoveryAttempts < MAX_H264_RECOVERY_ATTEMPTS
+          ) {
+            clearH264RecoveryTimer();
+            h264RecoveryTimer = setTimeout(() => {
+              if (h264FallbackReason === "decode-stall" || h264FallbackReason === "decode-error") {
+                attemptH264Recovery();
+              }
+            }, H264_RECOVERY_COOLDOWN_MS);
+          }
         }
       },
     });
@@ -321,6 +376,7 @@ export function VideoStage({
 
     return () => {
       cancelled = true;
+      clearH264RecoveryTimer();
       off();
       if (pipelineRef.current === pipeline) {
         pipelineRef.current = null;

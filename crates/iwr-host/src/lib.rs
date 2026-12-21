@@ -4,6 +4,7 @@ pub mod auth;
 pub mod auth_dialog;
 pub mod clipboard;
 pub mod clipboard_wire;
+pub mod diag_log;
 pub mod files;
 pub mod files_zip;
 pub(crate) mod files_zip_format;
@@ -104,6 +105,7 @@ pub struct HostServerConfig {
     pub allow_remote_unlock: bool,
     pub relay_url: Option<String>,
     pub relay_token: Option<String>,
+    pub diag_log_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for HostServerConfig {
@@ -155,6 +157,7 @@ impl Default for HostServerConfig {
             allow_remote_unlock: true,
             relay_url: None,
             relay_token: None,
+            diag_log_path: None,
         }
     }
 }
