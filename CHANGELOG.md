@@ -5,6 +5,22 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.5] - 2026-12-21
+
+### Fixed
+
+- **iPad -> macOS H.264/WebKit Black Screen & Snug Reconnect Race** (#10):
+  - Enabled VideoToolbox low-latency rate control and Constrained Baseline profile (with `Baseline_AutoLevel` fallback when software VT rejects Constrained Baseline) so SPS carries VUI bitstream restrictions, eliminating Apple WebKit's 16-frame DPB reorder buffer deadlock against the 13-frame sliding ACK window.
+  - Capped VideoToolbox H.264 expected FPS within Level 5.2 macroblock rate limits so 4K@120fps no longer promotes to Level 6.0 (`avc1.42003c`) rejected by WebKit.
+  - Added automatic client H.264 -> Tiled/JPEG fallback on unsupported codec configuration, decode stall, or consecutive decode errors, and guarded against async probe races re-enabling H.264 after fallback.
+  - Deferred premature Snug attachment to form-factor-incompatible displays during cold start and post-unlock reconnect settling when a compatible virtual screen is configured.
+
+### Improved
+
+- **Mobile Device List Card Layout & Single-Row Action Bar** (#11):
+  - Unified each mobile and narrow-web (`<640px`) device entry into a single cohesive 2-row card container (`Row 1`: platform avatar with online indicator, truncated device name, status badges, and metadata; `Row 2`: integrated subtle-divider single-row `flex-nowrap` action bar with right-aligned primary `Connect`/`Resume` pill and `>=36px` touch targets), preserving desktop 2-column Bento layout unchanged.
+  - Added an accessible viewport-clamped overflow menu (`...`) with keyboard navigation and `zh-CN`/`en` i18n labels so secondary actions fold cleanly on narrow mobile widths (`320px`, `375px`, `390px`) and expand inline on tablet (`768px`) without ever wrapping onto a 3rd row or causing horizontal page overflow.
+
 ## [3.1.4] - 2026-12-20
 
 ### Added
@@ -91,6 +107,7 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.5]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.5
 [3.1.4]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.4
 [3.1.3]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.3
 [3.1.2]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.2
