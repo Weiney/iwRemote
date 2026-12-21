@@ -1,6 +1,6 @@
 {
   "name": "@iwr/core",
-  "version": "3.1.4",
+  "version": "3.1.5",
   "private": true,
   "type": "module",
   "description": "iwRemote Direct P2P controller engine, multi-address race, flow control, and chunked file transfer",
