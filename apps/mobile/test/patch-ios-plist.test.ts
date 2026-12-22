@@ -305,6 +305,10 @@ describe("patchAppDelegateSwift", () => {
     expect(out).toContain("impactOccurred(intensity: 0.65)");
     expect(out).toContain("impactOccurred(intensity: 0.95)");
     expect(IWR_AUDIO_PLUGIN_SWIFT).toContain("@objc(IwrAudioPlugin)");
+    expect(IWR_AUDIO_PLUGIN_SWIFT).toContain(
+      'CAPPluginMethod(name: "enqueue", returnType: CAPPluginReturnNone)',
+    );
+    expect(IWR_AUDIO_PLUGIN_SWIFT).not.toContain('call.resolve(["ok": true])');
     expect(out).toContain("@objc(IwrAudioPlugin)");
     expect(out).toContain("public class IwrAudioPlugin: CAPPlugin, CAPBridgedPlugin");
     expect(out).toContain('public let jsName = "IwrAudio"');
@@ -411,7 +415,7 @@ describe("patchAppDelegateSwift", () => {
     expect(out).toContain("popoverPresentationController");
     expect(out).toContain("presenter.presentedViewController == nil");
     expect(out).toContain('"error": "presenter_busy"');
-    expect(out).toContain('call.reject("audio_engine_start_failed"');
+    expect(out).toContain('CAPPluginMethod(name: "enqueue", returnType: CAPPluginReturnNone)');
     expect(out).toContain("self.engineStartFailed = true");
 
     // Ensure no `import Foundation` or duplicate `import` statements appear below `class AppDelegate`

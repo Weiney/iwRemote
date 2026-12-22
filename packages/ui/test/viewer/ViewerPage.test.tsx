@@ -447,7 +447,7 @@ describe("ViewerPage lifecycle & <canvas> DirectVideoFrame stage", () => {
     }
   });
 
-  it("acks tiled frames at decode start under low queue, paints in strict order, and bounds queue safely", async () => {
+  it("defers tiled frame ACKs until paint, paints in strict order, and bounds queue safely", async () => {
     const { peers } = await renderViewer();
     const peer = await firstPeer(peers);
     act(() => void peer.connect());
@@ -508,24 +508,26 @@ describe("ViewerPage lifecycle & <canvas> DirectVideoFrame stage", () => {
         });
       });
 
-      // Both frame 1 and frame 2 started decoding concurrently (lookahead = 1) and acked at decode start; neither painted yet
+      // Both frame 1 and frame 2 started decoding concurrently (lookahead = 1); neither painted or ACKed yet
       expect(createSpy).toHaveBeenCalledTimes(2);
-      expect(peer.ackedFrames).toEqual([1, 2]);
+      expect(peer.ackedFrames).toEqual([]);
       expect(paintedLog).toEqual([]);
 
-      // Even if frame 2 finishes decoding BEFORE frame 1, frame 2 MUST NOT paint before frame 1!
+      // Even if frame 2 finishes decoding BEFORE frame 1, frame 2 MUST NOT paint or ACK before frame 1!
       await act(async () => {
         resolveFrame2({ width: 64, height: 64, label: "tile-2", close: vi.fn() });
         await Promise.resolve();
       });
       expect(paintedLog).toEqual([]);
+      expect(peer.ackedFrames).toEqual([]);
 
-      // Now frame 1 finishes decoding -> frame 1 paints, then frame 2 paints in strict order
+      // Now frame 1 finishes decoding -> frame 1 paints and ACKs, then frame 2 paints and ACKs in strict order
       await act(async () => {
         resolveFrame1({ width: 64, height: 64, label: "tile-1", close: vi.fn() });
         await Promise.resolve();
       });
       await waitFor(() => expect(paintedLog).toEqual(["tile-1", "tile-2"]));
+      expect(peer.ackedFrames).toEqual([1, 2]);
 
       // Queue >8 tiled deltas WITHOUT a following keyframe -> NONE are skipped (all 9 deltas paint & ack)
       paintedLog.length = 0;

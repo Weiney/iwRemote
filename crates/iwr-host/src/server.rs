@@ -54,6 +54,7 @@ use crate::auth_dialog::{
 };
 use crate::clipboard::ClipboardManager;
 use crate::clipboard_wire::{encode_clipboard_image_stream, send_encoded_clipboard_image};
+use crate::diag_log::DiagnosticLogger;
 use crate::files::{self, FileTransferManager, PreparedDownload, SessionFileState};
 use crate::h264_session::{H264SessionDriver, H264StepOutcome, H264StepRequest};
 use crate::outbound::{
@@ -195,6 +196,7 @@ pub(crate) struct SharedHostState {
     pub window_restore: Arc<WindowRestoreManager>,
     pub files: Arc<FileTransferManager>,
     pub clipboard: Arc<ClipboardManager>,
+    pub diag_log: Arc<DiagnosticLogger>,
     pub snug_writer: SnugObservationWriter,
     pub dock_autohide: MacosDockAutoHideGuard,
     dock_restore_retry_running: AtomicBool,
@@ -1437,6 +1439,7 @@ pub(crate) fn start_host_server(
     let (share_audio_tx, _) = watch::channel(config.share_audio);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let audio_hub = Arc::new(AudioHub::new(config.fake_capture, config.share_audio));
+    let diag_log = Arc::new(DiagnosticLogger::new(config.diag_log_path));
 
     let shared = Arc::new(SharedHostState {
         bound_port,
@@ -1483,6 +1486,7 @@ pub(crate) fn start_host_server(
         window_restore,
         files,
         clipboard,
+        diag_log,
         snug_writer,
         dock_autohide,
         dock_restore_retry_running: AtomicBool::new(false),
@@ -2007,6 +2011,7 @@ impl Default for TextFocusPointerState {
 struct SessionVideoState {
     session_id: String,
     peer_ip: String,
+    client_platform: Platform,
     session_mode: SessionMode,
     permissions: Permissions,
     active_display_id: RwLock<String>,
@@ -2035,6 +2040,7 @@ struct SessionVideoState {
     sent_frame_seq: AtomicU32,
     acked_frame_seq: AtomicU32,
     inflight_motion: AtomicU32,
+    last_frame_pixels: AtomicU64,
     output_scale_permille: AtomicU16,
     force_refresh: AtomicBool,
     display_reconcile_epoch: AtomicU64,
@@ -2981,6 +2987,7 @@ where
         send_auth_error(ctrl_tx, reason, false, None);
         return SessionEndKind::Explicit;
     }
+    let client_platform = client_info.platform;
     let permissions = clamp_permissions_for_mode(permissions, mode);
     let is_control = mode == SessionMode::Control && permissions.control;
     let initial_viewport = if is_control {
@@ -3412,6 +3419,7 @@ where
     let video_state = Arc::new(SessionVideoState {
         session_id: session_id.to_string(),
         peer_ip: peer_ip_str,
+        client_platform,
         session_mode: mode,
         permissions,
         active_display_id: RwLock::new(initial_display_id),
@@ -3441,6 +3449,7 @@ where
         sent_frame_seq: AtomicU32::new(0),
         acked_frame_seq: AtomicU32::new(0),
         inflight_motion: AtomicU32::new(0),
+        last_frame_pixels: AtomicU64::new(0),
         output_scale_permille: AtomicU16::new(1000),
         force_refresh: AtomicBool::new(true),
         display_reconcile_epoch: AtomicU64::new(0),
@@ -3453,6 +3462,20 @@ where
         auth_dialog_wake: Notify::new(),
         abr: Mutex::new(AbrController::new()),
     });
+
+    state.diag_log.log_event(
+        "session_connect",
+        &format!(
+            "sid={session_id} platform={:?} mode={:?} audio={}",
+            client_platform, mode, initial_audio_enabled
+        ),
+    );
+    if initial_audio_enabled {
+        state.diag_log.log_event(
+            "audio_state",
+            &format!("sid={session_id} active=true reason=init"),
+        );
+    }
 
     let (stop_tx, stop_rx) = watch::channel(false);
 
@@ -3816,9 +3839,17 @@ where
                 let effective_audio = share_now
                     && base_audio_perm
                     && video_state.user_wants_audio.load(Ordering::Acquire);
-                video_state
+                let prev_audio = video_state
                     .audio_enabled
-                    .store(effective_audio, Ordering::Release);
+                    .swap(effective_audio, Ordering::AcqRel);
+                if prev_audio != effective_audio {
+                    state.diag_log.log_event(
+                        "audio_state",
+                        &format!(
+                            "sid={session_id} active={effective_audio} reason=host_setting"
+                        ),
+                    );
+                }
                 let st_audio = state.clone();
                 let vs_audio = video_state.clone();
                 let sid_audio = session_id.to_string();
@@ -4233,7 +4264,25 @@ where
         }
     }
 
-    video_state.audio_enabled.store(false, Ordering::Release);
+    let was_audio_active = video_state.audio_enabled.swap(false, Ordering::AcqRel);
+    if was_audio_active {
+        state.diag_log.log_event(
+            "audio_state",
+            &format!("sid={session_id} active=false reason=disconnect"),
+        );
+    }
+    state.diag_log.log_event(
+        "session_disconnect",
+        &format!(
+            "sid={session_id} reason={} duration_ms={}",
+            if end_kind == SessionEndKind::Explicit {
+                "explicit"
+            } else {
+                "drop"
+            },
+            video_state.session_started_at.elapsed().as_millis()
+        ),
+    );
     let _ = stop_tx.send(true);
     {
         let mut dl_guard = active_downloads.lock().unwrap_or_else(|e| e.into_inner());
@@ -5616,7 +5665,13 @@ fn handle_session_control(
                 && permissions.audio
                 && state.is_share_audio_enabled();
             let active = enabled && permitted;
-            video_state.audio_enabled.store(active, Ordering::Release);
+            let prev_audio = video_state.audio_enabled.swap(active, Ordering::AcqRel);
+            if prev_audio != active {
+                state.diag_log.log_event(
+                    "audio_state",
+                    &format!("sid={session_id} active={active} reason=client_toggle"),
+                );
+            }
             let st_audio = state.clone();
             let vs_audio = video_state.clone();
             let sid_audio = session_id.to_string();
@@ -5647,15 +5702,24 @@ fn handle_session_control(
             output_scale_permille,
         } => {
             let clamped_scale = output_scale_permille.unwrap_or(1000).clamp(250, 1000);
-            video_state
+            let clamped_inflight = u32::from(max_inflight).clamp(2, 8);
+            let prev_tiled = video_state
                 .tiled_codec
-                .store(tiled_codec, Ordering::Release);
-            video_state
+                .swap(tiled_codec, Ordering::AcqRel);
+            let prev_h264 = video_state
                 .h264_codec
-                .store(h264_codec, Ordering::Release);
+                .swap(h264_codec, Ordering::AcqRel);
             video_state
                 .max_inflight
-                .store(u32::from(max_inflight).clamp(2, 8), Ordering::Release);
+                .store(clamped_inflight, Ordering::Release);
+            if prev_h264 != h264_codec || prev_tiled != tiled_codec {
+                state.diag_log.log_event(
+                    "stream_caps",
+                    &format!(
+                        "sid={session_id} h264={h264_codec} tiled={tiled_codec} max_inflight={clamped_inflight} scale={clamped_scale}"
+                    ),
+                );
+            }
             video_state
                 .lossless_settle
                 .store(lossless_settle, Ordering::Release);
@@ -7844,6 +7908,42 @@ pub(crate) const fn should_prefer_h264(
     }
 }
 
+/// Bound host FPS when `VIDEO_CODEC_TILED` / JPEG fallback is active on high-res or mobile clients
+/// so tiled fallback cannot snowball into GPU `createImageBitmap` saturation.
+pub(crate) fn effective_tiled_fps_cap(
+    client_platform: Platform,
+    frame_pixels: u64,
+    requested_fps: u32,
+) -> u32 {
+    let cap = if matches!(client_platform, Platform::Ios | Platform::Android) {
+        if frame_pixels >= 2_000_000 {
+            30
+        } else {
+            45
+        }
+    } else if frame_pixels >= 3_000_000 {
+        60
+    } else {
+        return requested_fps;
+    };
+    requested_fps.min(cap)
+}
+
+/// Bound per-rect horizontal JPEG/PNG strip fan-out when `VIDEO_CODEC_TILED` is active so
+/// mobile / high-res clients are never hit with 16+ concurrent `createImageBitmap` calls per frame.
+pub(crate) fn effective_tiled_max_strips(
+    client_platform: Platform,
+    frame_pixels: u64,
+) -> Option<usize> {
+    if matches!(client_platform, Platform::Ios | Platform::Android) {
+        Some(4)
+    } else if frame_pixels >= 3_000_000 {
+        Some(8)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_video_loop(
     video_state: Arc<SessionVideoState>,
@@ -8180,19 +8280,34 @@ async fn run_video_loop(
                 }
             }
 
-            // Monotonic deadline pacer (ABR-scaled from preset ceiling).
+            // Monotonic deadline pacer (ABR-scaled from preset ceiling, bounded for tiled fallback).
             let quality_for_pace = video_state_cap
                 .quality
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let user_settle_for_pace = video_state_cap.lossless_settle.load(Ordering::Acquire);
+            let h264_active_for_pace = should_prefer_h264(
+                video_state_cap.h264_codec.load(Ordering::Acquire),
+                quality_for_pace.codec,
+                !state_cap.fake_capture,
+            ) && !h264_hw_unavailable_cap.load(Ordering::Acquire);
+            let base_ceiling_fps = target_fps_for_settings(&quality_for_pace);
+            let pace_ceiling_fps = if h264_active_for_pace {
+                base_ceiling_fps
+            } else {
+                effective_tiled_fps_cap(
+                    video_state_cap.client_platform,
+                    video_state_cap.last_frame_pixels.load(Ordering::Acquire),
+                    base_ceiling_fps,
+                )
+            };
             let fps = video_state_cap
                 .abr
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .decide(
-                    target_fps_for_settings(&quality_for_pace),
+                    pace_ceiling_fps,
                     streaming_jpeg_quality(&quality_for_pace),
                     user_settle_for_pace,
                 )
@@ -8574,12 +8689,37 @@ async fn run_video_loop(
                 }
             }
 
+            let h264_active_for_job =
+                should_prefer_h264(use_h264, quality.codec, !state_cap.fake_capture)
+                    && !h264_hw_unavailable_cap.load(Ordering::Acquire);
+            let job_pixels = native_frame
+                .as_ref()
+                .map(|nf| {
+                    let (w, h) = nf.dims();
+                    u64::from(w) * u64::from(h)
+                })
+                .or_else(|| raw_frame.as_ref().map(|rf| u64::from(rf.width) * u64::from(rf.height)))
+                .unwrap_or_else(|| video_state_cap.last_frame_pixels.load(Ordering::Acquire));
+            if job_pixels > 0 {
+                video_state_cap
+                    .last_frame_pixels
+                    .store(job_pixels, Ordering::Release);
+            }
+            let job_ceiling_fps = if h264_active_for_job {
+                target_fps_for_settings(&quality)
+            } else {
+                effective_tiled_fps_cap(
+                    video_state_cap.client_platform,
+                    job_pixels,
+                    target_fps_for_settings(&quality),
+                )
+            };
             let abr_decision = video_state_cap
                 .abr
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .decide(
-                    target_fps_for_settings(&quality),
+                    job_ceiling_fps,
                     streaming_jpeg_quality(&quality),
                     allow_lossless_settle,
                 );
@@ -8632,6 +8772,9 @@ async fn run_video_loop(
         let mut last_sent_at: Option<Instant> = None;
         let mut was_tiled = false;
         let mut pending_force_keyframe = false;
+        let mut last_logged_codec: Option<&'static str> = None;
+        let mut last_logged_abr_scale: u16 = 1000;
+        let mut last_stall_log_at: Option<Instant> = None;
         let stats_enabled = video_stats_enabled();
         let mut stats = VideoStatsWindow::new();
 
@@ -8679,7 +8822,38 @@ async fn run_video_loop(
                 .load(Ordering::Acquire)
                 .clamp(2, 8);
             let inflight_now = video_state_enc.inflight_motion.load(Ordering::Acquire);
+            if job.abr_scale != last_logged_abr_scale {
+                state.diag_log.log_event(
+                    "abr_transition",
+                    &format!(
+                        "sid={} from_scale={} to_scale={} target_fps={} inflight={}",
+                        video_state_enc.session_id,
+                        last_logged_abr_scale,
+                        job.abr_scale,
+                        job.abr_fps,
+                        inflight_now
+                    ),
+                );
+                last_logged_abr_scale = job.abr_scale;
+            }
             if inflight_now >= max_inflight {
+                if last_stall_log_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    last_stall_log_at = Some(Instant::now());
+                    state.diag_log.log_event(
+                        "backpressure_stall",
+                        &format!(
+                            "sid={} inflight={} max_inflight={} sent_seq={} acked_seq={} scale={}",
+                            video_state_enc.session_id,
+                            inflight_now,
+                            max_inflight,
+                            sent_now,
+                            acked_now,
+                            job.abr_scale
+                        ),
+                    );
+                }
                 video_state_enc
                     .abr
                     .lock()
@@ -8910,6 +9084,11 @@ async fn run_video_loop(
                     (None, None, false, 0u64, 0usize)
                 } else {
                     let mut enc = tiled_encoder.take().unwrap_or_default();
+                    let tiled_pixels = u64::from(rf_owned.width) * u64::from(rf_owned.height);
+                    enc.set_max_strips_per_rect(effective_tiled_max_strips(
+                        video_state_enc.client_platform,
+                        tiled_pixels,
+                    ));
                     let q_copy = job.quality;
                     let allow_settle = job.allow_lossless_settle;
                     let max_jpeg_q = job.max_jpeg_quality;
@@ -9030,6 +9209,35 @@ async fn run_video_loop(
             }
 
             if let Some(encoded) = encoded_opt {
+                let active_codec = match encoded.codec {
+                    iwr_protocol::VIDEO_CODEC_H264 => "h264",
+                    iwr_protocol::VIDEO_CODEC_TILED => "tiled",
+                    iwr_protocol::VIDEO_CODEC_PNG => "png",
+                    _ => "jpeg",
+                };
+                if last_logged_codec != Some(active_codec) {
+                    let prev_codec = last_logged_codec.unwrap_or("none");
+                    let reason = if h264_fell_back {
+                        "h264_fallback"
+                    } else if prev_codec == "none" {
+                        "init"
+                    } else {
+                        "caps_or_quality"
+                    };
+                    state.diag_log.log_event(
+                        "codec_switch",
+                        &format!(
+                            "sid={} from={} to={} reason={} dims={}x{}",
+                            video_state_enc.session_id,
+                            prev_codec,
+                            active_codec,
+                            reason,
+                            encoded.width,
+                            encoded.height
+                        ),
+                    );
+                    last_logged_codec = Some(active_codec);
+                }
                 let next_seq = sent_now.wrapping_add(1).max(1);
                 video_state_enc
                     .sent_frame_seq
@@ -9865,6 +10073,7 @@ mod tests {
         let video_state = Arc::new(SessionVideoState {
             session_id: "sess-clip".to_string(),
             peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Macos,
             session_mode: SessionMode::Control,
             permissions: Permissions::default(),
             active_display_id: RwLock::new("primary".to_string()),
@@ -9893,6 +10102,7 @@ mod tests {
             sent_frame_seq: AtomicU32::new(0),
             acked_frame_seq: AtomicU32::new(0),
         inflight_motion: AtomicU32::new(0),
+        last_frame_pixels: AtomicU64::new(0),
         output_scale_permille: AtomicU16::new(1000),
             force_refresh: AtomicBool::new(false),
             display_reconcile_epoch: AtomicU64::new(0),
@@ -10026,6 +10236,7 @@ mod tests {
         let video_state = Arc::new(SessionVideoState {
             session_id: "sess-snug".to_string(),
             peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Macos,
             session_mode: SessionMode::Control,
             permissions: Permissions::default(),
             active_display_id: RwLock::new("synthetic-0".to_string()),
@@ -10054,6 +10265,7 @@ mod tests {
             sent_frame_seq: AtomicU32::new(0),
             acked_frame_seq: AtomicU32::new(0),
         inflight_motion: AtomicU32::new(0),
+        last_frame_pixels: AtomicU64::new(0),
         output_scale_permille: AtomicU16::new(1000),
             force_refresh: AtomicBool::new(false),
             display_reconcile_epoch: AtomicU64::new(0),
@@ -10237,6 +10449,7 @@ mod tests {
         let video_state = Arc::new(SessionVideoState {
             session_id: "sess-lock-gate".to_string(),
             peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Macos,
             session_mode: SessionMode::Control,
             permissions: Permissions::default(),
             active_display_id: RwLock::new("primary".to_string()),
@@ -10265,6 +10478,7 @@ mod tests {
             sent_frame_seq: AtomicU32::new(0),
             acked_frame_seq: AtomicU32::new(0),
         inflight_motion: AtomicU32::new(0),
+        last_frame_pixels: AtomicU64::new(0),
         output_scale_permille: AtomicU16::new(1000),
             force_refresh: AtomicBool::new(false),
             display_reconcile_epoch: AtomicU64::new(0),
@@ -10835,6 +11049,7 @@ mod tests {
         let video_state = Arc::new(SessionVideoState {
             session_id: "sess-snug-lock".to_string(),
             peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Macos,
             session_mode: SessionMode::Control,
             permissions: Permissions::default(),
             active_display_id: RwLock::new("synthetic-0".to_string()),
@@ -10867,6 +11082,7 @@ mod tests {
             sent_frame_seq: AtomicU32::new(0),
             acked_frame_seq: AtomicU32::new(0),
         inflight_motion: AtomicU32::new(0),
+        last_frame_pixels: AtomicU64::new(0),
         output_scale_permille: AtomicU16::new(1000),
             force_refresh: AtomicBool::new(false),
             display_reconcile_epoch: AtomicU64::new(0),
@@ -11003,6 +11219,7 @@ mod tests {
         let video_state = Arc::new(SessionVideoState {
             session_id: "sess-mid-lock".to_string(),
             peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Macos,
             session_mode: SessionMode::Control,
             permissions: Permissions::default(),
             active_display_id: RwLock::new("cg-10".to_string()),
@@ -11035,6 +11252,7 @@ mod tests {
             sent_frame_seq: AtomicU32::new(0),
             acked_frame_seq: AtomicU32::new(0),
         inflight_motion: AtomicU32::new(0),
+        last_frame_pixels: AtomicU64::new(0),
         output_scale_permille: AtomicU16::new(1000),
             force_refresh: AtomicBool::new(false),
             display_reconcile_epoch: AtomicU64::new(0),
@@ -11162,6 +11380,7 @@ mod tests {
         let video_state = Arc::new(SessionVideoState {
             session_id: session_id.to_string(),
             peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Macos,
             session_mode: SessionMode::Control,
             permissions: Permissions::default(),
             active_display_id: RwLock::new("vdd-1".to_string()),
@@ -11194,6 +11413,7 @@ mod tests {
             sent_frame_seq: AtomicU32::new(0),
             acked_frame_seq: AtomicU32::new(0),
         inflight_motion: AtomicU32::new(0),
+        last_frame_pixels: AtomicU64::new(0),
         output_scale_permille: AtomicU16::new(1000),
             force_refresh: AtomicBool::new(false),
             display_reconcile_epoch: AtomicU64::new(0),
@@ -11379,6 +11599,7 @@ mod tests {
         let video_state = Arc::new(SessionVideoState {
             session_id: sid.to_string(),
             peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Macos,
             session_mode: SessionMode::Control,
             permissions: Permissions::default(),
             active_display_id: RwLock::new("primary".to_string()),
@@ -11407,6 +11628,7 @@ mod tests {
             sent_frame_seq: AtomicU32::new(0),
             acked_frame_seq: AtomicU32::new(0),
         inflight_motion: AtomicU32::new(0),
+        last_frame_pixels: AtomicU64::new(0),
         output_scale_permille: AtomicU16::new(1000),
             force_refresh: AtomicBool::new(false),
             display_reconcile_epoch: AtomicU64::new(0),
@@ -11816,5 +12038,29 @@ mod tests {
             ),
             Some("cg-216".to_string())
         );
+    }
+
+    #[test]
+    fn tiled_fallback_bounds_fps_and_strips_for_mobile_and_high_res_clients() {
+        // High-res tablet (2420x1668 = 4.04 MP) requesting 120 FPS in tiled fallback -> capped at 30 FPS & 4 strips
+        let tablet_pixels = 2420u64 * 1668u64;
+        assert_eq!(effective_tiled_fps_cap(Platform::Ios, tablet_pixels, 120), 30);
+        assert_eq!(effective_tiled_fps_cap(Platform::Ios, tablet_pixels, 24), 24);
+        assert_eq!(effective_tiled_max_strips(Platform::Ios, tablet_pixels), Some(4));
+
+        // Smaller mobile display (< 2 MP) -> capped at 45 FPS & 4 strips
+        let phone_pixels = 1280u64 * 720u64;
+        assert_eq!(effective_tiled_fps_cap(Platform::Android, phone_pixels, 120), 45);
+        assert_eq!(effective_tiled_max_strips(Platform::Android, phone_pixels), Some(4));
+
+        // High-res desktop (4K) -> capped at 60 FPS & 8 strips
+        let uhd_pixels = 3840u64 * 2160u64;
+        assert_eq!(effective_tiled_fps_cap(Platform::Macos, uhd_pixels, 120), 60);
+        assert_eq!(effective_tiled_max_strips(Platform::Macos, uhd_pixels), Some(8));
+
+        // Standard 1080p desktop -> uncapped
+        let fhd_pixels = 1920u64 * 1080u64;
+        assert_eq!(effective_tiled_fps_cap(Platform::Windows, fhd_pixels, 120), 120);
+        assert_eq!(effective_tiled_max_strips(Platform::Windows, fhd_pixels), None);
     }
 }

@@ -399,7 +399,14 @@ export class DirectControllerPeer
   private ws: WebSocket | null = null;
   private txCipher: DirectionalCipher | null = null;
   private rxCipher: DirectionalCipher | null = null;
-  private rxQueue: Promise<void> = Promise.resolve();
+  private rxPending: Array<
+    | { readonly kind: "message"; readonly data: unknown }
+    | { readonly kind: "close"; readonly ws: WebSocket }
+  > = [];
+  private rxDraining = false;
+  private rxYieldTimer: ReturnType<typeof setTimeout> | null = null;
+  private rxSliceWorkMs = 0;
+  private rxLastWorkAt = 0;
 
   private ctlEphSk: Uint8Array | null = null;
   private ctlEphPk: Uint8Array | null = null;
@@ -1361,6 +1368,14 @@ export class DirectControllerPeer
     this.cancelCandidateRace?.();
     this.cancelCandidateRace = null;
 
+    if (this.rxYieldTimer !== null) {
+      clearTimeout(this.rxYieldTimer);
+      this.rxYieldTimer = null;
+    }
+    this.rxPending.length = 0;
+    this.rxDraining = false;
+    this.rxSliceWorkMs = 0;
+
     if (this.helloTimer) {
       clearTimeout(this.helloTimer);
       this.helloTimer = null;
@@ -1726,25 +1741,17 @@ export class DirectControllerPeer
       if (this.isClosed || this.ws !== ws) return;
       this.lastRxAt = Date.now();
       this.rxSeq += 1;
-      const data: unknown = ev.data;
-      this.rxQueue = this.rxQueue
-        .catch(() => {})
-        .then(() => this.onSocketMessage(data))
-        .catch((err) => {
-          this.log.error("direct socket message handler failed", err);
-          this.close(CloseReasons.protocolError);
-        });
+      this.rxPending.push({ kind: "message", data: ev.data });
+      if (!this.rxDraining && this.rxYieldTimer === null) {
+        this.drainRxQueue();
+      }
     });
 
     ws.addEventListener("close", () => {
-      this.rxQueue = this.rxQueue
-        .catch(() => {})
-        .then(() => {
-          if (!this.isClosed && this.ws === ws) {
-            this.close(CloseReasons.peerGone);
-          }
-        })
-        .catch(() => {});
+      this.rxPending.push({ kind: "close", ws });
+      if (!this.rxDraining && this.rxYieldTimer === null) {
+        this.drainRxQueue();
+      }
     });
 
     ws.addEventListener("error", () => {
@@ -1784,32 +1791,113 @@ export class DirectControllerPeer
     }
   }
 
-  private async onSocketMessage(data: unknown): Promise<void> {
-    if (this.isClosed) return;
+  private static readonly RX_SLICE_BUDGET_MS = 5;
 
-    if (!this.helloDone) {
-      if (typeof data !== "string") {
-        this.close(CloseReasons.protocolError);
-        return;
+  private static nowMonotonicMs(): number {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  }
+
+  private scheduleRxYield(): void {
+    if (this.rxYieldTimer !== null || this.isClosed) return;
+    this.rxYieldTimer = setTimeout(() => {
+      this.rxYieldTimer = null;
+      this.rxSliceWorkMs = 0;
+      if (!this.isClosed && this.rxPending.length > 0 && !this.rxDraining) {
+        this.drainRxQueue();
       }
-      this.handleHostHello(data);
-      return;
+    }, 0);
+  }
+
+  private drainRxQueue(): void {
+    if (this.rxDraining || this.isClosed) return;
+    this.rxDraining = true;
+    const now = DirectControllerPeer.nowMonotonicMs();
+    if (this.rxLastWorkAt > 0 && now - this.rxLastWorkAt >= 8) {
+      this.rxSliceWorkMs = 0;
     }
 
-    // Post-hello: ONLY encrypted binary DirectionalCipher frames are permitted!
-    let raw: Uint8Array;
-    if (data instanceof ArrayBuffer) {
-      raw = new Uint8Array(data);
-    } else if (ArrayBuffer.isView(data)) {
-      raw = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    } else if (typeof Blob !== "undefined" && data instanceof Blob) {
-      raw = new Uint8Array(await data.arrayBuffer());
-      if (this.isClosed) return;
-    } else {
+    let headIdx = 0;
+    let processedInSlice = 0;
+    try {
+      while (headIdx < this.rxPending.length) {
+        if (this.isClosed) {
+          this.rxPending.length = 0;
+          this.rxDraining = false;
+          return;
+        }
+        if (processedInSlice > 0 && this.rxSliceWorkMs >= DirectControllerPeer.RX_SLICE_BUDGET_MS) {
+          this.rxPending = this.rxPending.slice(headIdx);
+          this.rxDraining = false;
+          this.scheduleRxYield();
+          return;
+        }
+
+        const item = this.rxPending[headIdx++]!;
+        if (item.kind === "close") {
+          if (!this.isClosed && this.ws === item.ws) {
+            this.close(CloseReasons.peerGone);
+          }
+          processedInSlice += 1;
+          continue;
+        }
+
+        const t0 = DirectControllerPeer.nowMonotonicMs();
+        let pendingAsync: Promise<void> | null = null;
+        try {
+          pendingAsync = this.onSocketMessage(item.data);
+        } catch (err) {
+          this.log.error("direct socket message handler failed", err);
+          this.close(CloseReasons.protocolError);
+          this.rxPending.length = 0;
+          this.rxDraining = false;
+          return;
+        }
+
+        const t1 = DirectControllerPeer.nowMonotonicMs();
+        this.rxSliceWorkMs += Math.max(0, t1 - t0);
+        this.rxLastWorkAt = t1;
+        processedInSlice += 1;
+
+        if (pendingAsync !== null) {
+          this.rxPending = this.rxPending.slice(headIdx);
+          pendingAsync
+            .then(
+              () => {},
+              (err) => {
+                this.log.error("direct socket message handler failed", err);
+                this.close(CloseReasons.protocolError);
+              },
+            )
+            .finally(() => {
+              this.rxDraining = false;
+              if (this.isClosed || this.rxPending.length === 0) return;
+              if (this.rxSliceWorkMs >= DirectControllerPeer.RX_SLICE_BUDGET_MS) {
+                this.scheduleRxYield();
+              } else {
+                this.drainRxQueue();
+              }
+            });
+          return;
+        }
+      }
+
+      this.rxPending.length = 0;
+      this.rxDraining = false;
+      if (this.rxSliceWorkMs >= DirectControllerPeer.RX_SLICE_BUDGET_MS) {
+        this.scheduleRxYield();
+      }
+    } catch (err) {
+      this.rxPending.length = 0;
+      this.rxDraining = false;
+      this.log.error("direct socket rx drain failed", err);
       this.close(CloseReasons.protocolError);
-      return;
     }
+  }
 
+  private dispatchEncryptedBytes(raw: Uint8Array): void {
+    if (this.isClosed) return;
     if (!this.rxCipher) {
       this.close(CloseReasons.protocolError);
       return;
@@ -1824,7 +1912,39 @@ export class DirectControllerPeer
       return;
     }
 
-    await this.handleDecryptedFrame(opened.channel, opened.payload);
+    this.handleDecryptedFrame(opened.channel, opened.payload);
+  }
+
+  private onSocketMessage(data: unknown): Promise<void> | null {
+    if (this.isClosed) return null;
+
+    if (!this.helloDone) {
+      if (typeof data !== "string") {
+        this.close(CloseReasons.protocolError);
+        return null;
+      }
+      this.handleHostHello(data);
+      return null;
+    }
+
+    // Post-hello: ONLY encrypted binary DirectionalCipher frames are permitted!
+    if (data instanceof ArrayBuffer) {
+      this.dispatchEncryptedBytes(new Uint8Array(data));
+      return null;
+    }
+    if (ArrayBuffer.isView(data)) {
+      this.dispatchEncryptedBytes(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      return null;
+    }
+    if (typeof Blob !== "undefined" && data instanceof Blob) {
+      return data.arrayBuffer().then((buf) => {
+        if (!this.isClosed) {
+          this.dispatchEncryptedBytes(new Uint8Array(buf));
+        }
+      });
+    }
+    this.close(CloseReasons.protocolError);
+    return null;
   }
 
   private handleHostHello(rawText: string): void {
@@ -1981,7 +2101,7 @@ export class DirectControllerPeer
   // Encrypted Frame Dispatch
   // ---------------------------------------------------------------------------
 
-  private async handleDecryptedFrame(channel: number, payload: Uint8Array): Promise<void> {
+  private handleDecryptedFrame(channel: number, payload: Uint8Array): void {
     if (this.isClosed) return;
 
     if (this._state !== "connected") {

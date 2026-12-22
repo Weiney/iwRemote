@@ -203,6 +203,27 @@ describe("v3 constants & binary wire headers", () => {
     );
     expect(decDelta).toEqual({ flags: 0, annexB: h264DeltaAnnexB });
 
+    // Delta frame uses O(1) header validation (does NOT full-scan payload bytes at 120 FPS):
+    // an interior 00 00 01 00 byte pattern inside a delta slice does not trigger a full-buffer scan error,
+    // while invalid first NAL type 0 or missing Annex-B start code is still rejected.
+    const deltaWithInteriorPattern = new Uint8Array([
+      0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x00, 0x01, 0x00, 0xff,
+    ]);
+    expect(
+      decodeH264VideoPayload(encodeH264VideoPayload({ flags: 0, annexB: deltaWithInteriorPattern }))
+        .annexB,
+    ).toEqual(deltaWithInteriorPattern);
+    expect(() =>
+      decodeH264VideoPayload(
+        encodeH264VideoPayload({ flags: 0, annexB: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x00]) }),
+      ),
+    ).toThrow();
+    expect(() =>
+      decodeH264VideoPayload(
+        encodeH264VideoPayload({ flags: 0, annexB: new Uint8Array([0x00, 0x00, 0x00, 0x01]) }),
+      ),
+    ).toThrow();
+
     expect(() =>
       decodeH264VideoPayload(
         encodeH264VideoPayload({

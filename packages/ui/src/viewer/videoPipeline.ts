@@ -3,6 +3,7 @@ import {
   createH264CanvasDecoder,
   decodeImageAsset,
   decodeTiledAssets,
+  isIosOrIpadOsWebKit,
   paintFullFrameToCanvas,
   paintTiledFrameToCanvas,
   type DecodedTileAsset,
@@ -13,7 +14,7 @@ export { getCanvasContext2d, invalidateCanvasContext2d } from "./videoDecode";
 
 const DEFAULT_MAX_INFLIGHT = 8;
 const MAX_TILED_QUEUE_LEN = 16;
-const TILED_DECODE_LOOKAHEAD = 1;
+const DEFAULT_TILED_DECODE_LOOKAHEAD = 1;
 const TELEMETRY_THROTTLE_MS = 800;
 
 export interface ClientRenderTelemetry {
@@ -33,10 +34,13 @@ export interface VideoPipelineDeps {
   readonly onH264Fallback?: (reason: H264FallbackReason) => void;
   readonly h264StallTimeoutMs?: number;
   readonly maxInflight?: number;
+  readonly isMobile?: boolean;
+  readonly tiledDecodeLookahead?: number;
 }
 
 export interface VideoPipeline {
   enqueue(frame: DirectVideoFrame, shouldAck: boolean): void;
+  resetH264Decoder(): void;
   dispose(): void;
 }
 
@@ -67,10 +71,15 @@ interface PendingFullEntry extends AckableEntry {
   skipDraw: boolean;
 }
 
-/** Create a bounded video decode/paint pipeline keeping tiled paint order strict and adaptive ACK pacing. */
+/** Create a bounded video decode/paint pipeline keeping tiled paint order strict and truthful ACK pacing. */
 export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
   const maxInflight = Math.max(1, deps.maxInflight ?? DEFAULT_MAX_INFLIGHT);
-  const fastAckWatermark = Math.max(1, Math.floor(maxInflight / 2));
+  const tiledDecodeLookahead =
+    deps.tiledDecodeLookahead !== undefined
+      ? Math.max(0, deps.tiledDecodeLookahead)
+      : deps.isMobile || isIosOrIpadOsWebKit()
+        ? 0
+        : DEFAULT_TILED_DECODE_LOOKAHEAD;
   let alive = true;
   let firstFrameFired = false;
   let latestDrawnSeq = 0;
@@ -189,33 +198,11 @@ export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
     }
   };
 
-  const countTiledWaiting = (exclude?: PendingTiledEntry): number => {
-    let count = 0;
-    for (const queued of tiledQueue) {
-      if (queued !== exclude && queued.decodePromise === null) {
-        count += 1;
-      }
-    }
-    return count;
-  };
-
-  const maybeFastAckTiled = (entry: PendingTiledEntry) => {
-    if (!alive || entry.acked || maxInflight < 4) return;
-    const hasUnackedAhead =
-      (drainingTiledEntry !== null && drainingTiledEntry !== entry && !drainingTiledEntry.acked) ||
-      tiledQueue.some((queued) => queued !== entry && queued.frame.seq < entry.frame.seq && !queued.acked);
-    if (hasUnackedAhead) return;
-    if (countTiledWaiting(entry) <= fastAckWatermark) {
-      ackEntryOnce(entry, entry.frame.seq);
-    }
-  };
-
   const startTiledDecode = (entry: PendingTiledEntry) => {
     if (entry.decodePromise) return;
     const { frame } = entry;
     const tiles = frame.tiles ?? [];
     if (tiles.length === 0) return;
-    maybeFastAckTiled(entry);
     entry.decodeStartedAt = nowMs();
     const promise = decodeTiledAssets(tiles, pendingCleanups);
     promise.catch(() => {});
@@ -230,7 +217,7 @@ export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
         activeDecodes += 1;
       }
     }
-    const maxConcurrentDecodes = 1 + TILED_DECODE_LOOKAHEAD;
+    const maxConcurrentDecodes = 1 + tiledDecodeLookahead;
     for (const queued of tiledQueue) {
       if (activeDecodes >= maxConcurrentDecodes) break;
       if (queued.decodePromise !== null) continue;
@@ -314,9 +301,6 @@ export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
         try {
           if (!entry.decodePromise) {
             startTiledDecode(entry);
-          } else {
-            // If a lookahead decode deferred ACK only because an earlier frame was un-acked, catch up now if queue <= watermark.
-            maybeFastAckTiled(entry);
           }
           kickTiledDecodes();
           const decoded = await entry.decodePromise!;
@@ -383,9 +367,10 @@ export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
       decodePromise: null,
     };
 
-    // Lossless-settle frames must be ACKed immediately on receipt so they never hold the host window.
-    // Note: host ACKs are cumulative (fetch_max), so ACKing a settle frame on receipt implicitly ACKs any earlier still-queued frames.
-    if (isSettle) {
+    // Only ACK a lossless-settle frame immediately on receipt when no earlier motion frames are
+    // queued or decoding; host ACKs are cumulative (fetch_max), so ACKing a settle frame while
+    // earlier motion frames are still pending would falsely clear host inflight_motion.
+    if (isSettle && tiledQueue.length === 0 && !drainingTiled) {
       ackEntryOnce(entry, frame.seq);
     }
 
@@ -430,11 +415,6 @@ export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
       }
     }
 
-    const queuedBeforeThis = pendingFullEntries.size - 1;
-    if (alive && maxInflight >= 4 && queuedBeforeThis <= fastAckWatermark) {
-      ackEntryOnce(entry, frame.seq);
-    }
-
     const mime = frame.codec === "png" ? "image/png" : "image/jpeg";
     void decodeImageAsset(frame.bytes, mime, pendingCleanups)
       .then((asset) => {
@@ -468,9 +448,6 @@ export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
       latestFullSeq = frame.seq;
     }
     const entry: AckableEntry = { shouldAck, acked: false };
-    if (alive && maxInflight >= 4 && h264Decoder.pendingCount() <= fastAckWatermark) {
-      ackEntryOnce(entry, frame.seq);
-    }
     h264Decoder.enqueue({
       seq: frame.seq,
       width: frame.width,
@@ -493,6 +470,10 @@ export function createVideoPipeline(deps: VideoPipelineDeps): VideoPipeline {
       } else {
         enqueueFull(frame, shouldAck);
       }
+    },
+    resetH264Decoder() {
+      if (!alive) return;
+      h264Decoder.reset();
     },
     dispose() {
       alive = false;

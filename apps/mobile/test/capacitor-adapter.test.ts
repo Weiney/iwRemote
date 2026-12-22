@@ -1261,6 +1261,72 @@ describe("capacitor-adapter (Serverless Direct P2P)", () => {
     }
   });
 
+  it("supports fire-and-forget IwrAudio.enqueue, applies burst/in-flight overload drop, and encodes base64 accurately", async () => {
+    const { encodeUint8ToBase64 } = await import("../src/native-bridge-utils");
+    for (const len of [0, 1, 2, 3, 4, 5, 3840, 70_000]) {
+      const buf = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        buf[i] = (i * 37 + 13) & 0xff;
+      }
+      expect(encodeUint8ToBase64(buf)).toBe(Buffer.from(buf).toString("base64"));
+    }
+
+    mocks.platform = "ios";
+    // Simulate CAPPluginReturnNone fire-and-forget returning undefined
+    mocks.audioEnqueue.mockImplementation(() => undefined as unknown as Promise<void>);
+    const adapter = createCapacitorAdapter({ appVersion: "3.1.5" });
+    await adapter.ready;
+
+    const audioFrame = {
+      sampleRate: 48_000,
+      channels: 2 as const,
+      frameCount: 960, // 20ms packet
+      seq: 1,
+      left: new Float32Array(960),
+      right: new Float32Array(960),
+    };
+
+    // Burst 12 packets at identical timestamp -> burst token bucket caps dispatches at 6 and drops excess safely
+    const nowSpy = vi.spyOn(performance, "now").mockReturnValue(1_000);
+    for (let i = 0; i < 12; i++) {
+      expect(adapter.playAudioFrame?.({ ...audioFrame, seq: i + 1 })).toBe(true);
+    }
+    expect(mocks.audioEnqueue).toHaveBeenCalledTimes(6);
+
+    // After 40ms elapses (2 frame durations), 2 more packets are accepted
+    nowSpy.mockReturnValue(1_040);
+    expect(adapter.playAudioFrame?.({ ...audioFrame, seq: 13 })).toBe(true);
+    expect(adapter.playAudioFrame?.({ ...audioFrame, seq: 14 })).toBe(true);
+    expect(adapter.playAudioFrame?.({ ...audioFrame, seq: 15 })).toBe(true);
+    expect(mocks.audioEnqueue).toHaveBeenCalledTimes(8);
+
+    // Promise-based overload cap (e.g., Android stalled bridge) drops once 6 promises are in flight
+    adapter.stopAudioPlayback?.();
+    mocks.audioEnqueue.mockClear();
+    const pendingResolvers: Array<() => void> = [];
+    mocks.audioEnqueue.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          pendingResolvers.push(resolve);
+        }),
+    );
+    let t = 2_000;
+    for (let i = 0; i < 10; i++) {
+      nowSpy.mockReturnValue(t);
+      t += 20;
+      expect(adapter.playAudioFrame?.({ ...audioFrame, seq: 100 + i })).toBe(true);
+    }
+    expect(mocks.audioEnqueue).toHaveBeenCalledTimes(6);
+    pendingResolvers.shift()!();
+    await Promise.resolve();
+    nowSpy.mockReturnValue(t);
+    expect(adapter.playAudioFrame?.({ ...audioFrame, seq: 111 })).toBe(true);
+    expect(mocks.audioEnqueue).toHaveBeenCalledTimes(7);
+
+    adapter.dispose();
+    nowSpy.mockRestore();
+  });
+
   it("preferencesKV shields against Preferences rejections and timeouts using in-memory fallback Map", async () => {
     const { Preferences } = await import("@capacitor/preferences");
     const kv = preferencesKV(500);

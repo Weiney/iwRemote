@@ -417,6 +417,7 @@ struct HostFlags {
     fake_capture: bool,
     fake_input_log: Option<PathBuf>,
     download_dir: PathBuf,
+    diag_log_path: PathBuf,
 }
 
 struct ActiveDownloadFile {
@@ -504,6 +505,7 @@ impl IpcRouter {
             fake_capture: config.fake_capture,
             fake_input_log: config.fake_input_log.clone(),
             download_dir: config.download_dir.clone(),
+            diag_log_path: config.data_dir.join("logs").join("host-diagnostics.log"),
         };
 
         let (initial_host, initial_status) = start_host_instance(
@@ -2981,6 +2983,7 @@ fn start_host_instance(
         allow_remote_unlock: settings.allow_remote_unlock,
         relay_url: settings.relay_url.clone(),
         relay_token: settings.relay_token.clone(),
+        diag_log_path: Some(flags.diag_log_path.clone()),
     };
 
     match HostRuntime::start(cfg) {

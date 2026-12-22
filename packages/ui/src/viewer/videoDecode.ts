@@ -27,12 +27,21 @@ function getImageFallbackTimeoutMs(): number {
     : IMAGE_FALLBACK_TIMEOUT_MS;
 }
 
+/** Detect iOS / iPadOS WebKit where `desynchronized: true` Canvas2D triggers GPU IPC stalls. */
+export function isIosOrIpadOsWebKit(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent ?? "";
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  // iPadOS 13+ desktop-class Safari / WKWebView reports Macintosh with touch points
+  const maxTouchPoints = typeof navigator.maxTouchPoints === "number" ? navigator.maxTouchPoints : 0;
+  return /Macintosh/i.test(ua) && maxTouchPoints > 1;
+}
+
 function acquireCanvasContext2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
-  const optionAttempts: ReadonlyArray<CanvasRenderingContext2DSettings | undefined> = [
-    { alpha: false, desynchronized: true },
-    { alpha: false },
-    undefined,
-  ];
+  const optionAttempts: ReadonlyArray<CanvasRenderingContext2DSettings | undefined> =
+    isIosOrIpadOsWebKit()
+      ? [{ alpha: false }, undefined]
+      : [{ alpha: false, desynchronized: true }, { alpha: false }, undefined];
   for (const options of optionAttempts) {
     try {
       const ctx = options ? canvas.getContext("2d", options) : canvas.getContext("2d");

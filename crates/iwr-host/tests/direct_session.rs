@@ -101,6 +101,7 @@ fn make_test_config(dir: &TempTestDir) -> HostServerConfig {
         allow_remote_unlock: true,
         relay_url: None,
         relay_token: None,
+        diag_log_path: None,
     }
 }
 

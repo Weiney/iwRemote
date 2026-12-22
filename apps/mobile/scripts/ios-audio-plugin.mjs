@@ -50,7 +50,7 @@ public class IwrAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "IwrAudioPlugin"
     public let jsName = "IwrAudio"
     public let pluginMethods: [CAPPluginMethod] = [
-        CAPPluginMethod(name: "enqueue", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "enqueue", returnType: CAPPluginReturnNone),
         CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
     ]
 
@@ -230,16 +230,13 @@ public class IwrAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let pcm16 = call.getString("pcm16"),
               let frames = call.getInt("frames"),
               frames > 0, frames <= 8192 else {
-            call.reject("invalid_audio_frame")
             return
         }
         let sampleRate = call.getDouble("sampleRate") ?? 48000.0
         guard sampleRate.isFinite, sampleRate >= 8000.0, sampleRate <= 192000.0 else {
-            call.reject("invalid_audio_sample_rate")
             return
         }
         guard let data = Data(base64Encoded: pcm16), data.count >= frames * 4 else {
-            call.reject("invalid_audio_payload")
             return
         }
 
@@ -248,12 +245,10 @@ public class IwrAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self = self,
                   let (eng, player, format) = self.ensureGraph(sampleRate: sampleRate),
                   let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {
-                call.reject("audio_graph_unavailable")
                 return
             }
             buf.frameLength = AVAudioFrameCount(frames)
             guard let channels = buf.floatChannelData else {
-                call.reject("audio_buffer_unavailable")
                 return
             }
             let leftPtr = channels[0]
@@ -281,14 +276,12 @@ public class IwrAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.needsRebuild = true
                         self.engineStartFailed = true
                         self.preRoll.removeAll()
-                        call.reject("audio_engine_start_failed", nil, error)
                         return
                     }
                 } else {
                     self.engineStartFailed = false
                 }
             }
-            call.resolve(["ok": true])
 
             if self.isPlaying && self.inFlightBuffers <= 0 {
                 self.isPlaying = false

@@ -31,6 +31,7 @@ fn max_workers_cap() -> usize {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn push_rect_with_strips(
     out: &mut Vec<TileEncodeTask>,
     x: u32,
@@ -39,8 +40,22 @@ pub(crate) fn push_rect_with_strips(
     h: u32,
     codec: u8,
 ) {
+    push_rect_with_strips_capped(out, x, y, w, h, codec, None);
+}
+
+pub(crate) fn push_rect_with_strips_capped(
+    out: &mut Vec<TileEncodeTask>,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    codec: u8,
+    max_strips: Option<usize>,
+) {
     if w.saturating_mul(h) >= PARALLEL_STRIP_PIXEL_THRESHOLD && h >= MIN_STRIP_ROWS {
-        let target_strips = u32::try_from(max_workers_cap()).unwrap_or(4).max(1);
+        let worker_cap = max_workers_cap();
+        let effective_cap = max_strips.map_or(worker_cap, |limit| limit.clamp(1, worker_cap));
+        let target_strips = u32::try_from(effective_cap).unwrap_or(4).max(1);
         let step = ((h.div_ceil(target_strips) + 15) & !15).max(MIN_STRIP_ROWS);
         let mut cur_y = 0u32;
         while cur_y < h {
@@ -367,5 +382,33 @@ mod tests {
                 (task.x, task.y, task.w, task.h)
             );
         }
+    }
+
+    #[test]
+    fn push_rect_with_strips_capped_bounds_strip_count_and_covers_full_height() {
+        let mut tasks = Vec::new();
+        push_rect_with_strips_capped(
+            &mut tasks,
+            0,
+            0,
+            2420,
+            1668,
+            iwr_protocol::VIDEO_CODEC_JPEG,
+            Some(4),
+        );
+        assert!(!tasks.is_empty());
+        assert!(
+            tasks.len() <= 4,
+            "capped strips must not exceed 4, got {}",
+            tasks.len()
+        );
+        let mut covered_y = 0u32;
+        for t in &tasks {
+            assert_eq!(t.x, 0);
+            assert_eq!(t.w, 2420);
+            assert_eq!(t.y, covered_y);
+            covered_y += t.h;
+        }
+        assert_eq!(covered_y, 1668);
     }
 }
