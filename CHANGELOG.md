@@ -5,6 +5,22 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.6] - 2026-12-22
+
+### Fixed
+
+- **iPadOS / Mobile LAN Viewer Freeze & End-to-End Backpressure** (#12):
+  - Tracked synchronous `opChain` backlog in `h264Decode.pendingCount()` (closing the zero-pending blind spot during `VideoDecoder.isConfigSupported` probing), bounded `opChain` depth with keyframe resync, removed premature pre-decode Fast-ACK across H.264/Tiled/Full codecs, and deferred `isSettle` ACKs while earlier motion frames remain queued so host `max_inflight` and ABR throttling respond accurately to client saturation.
+  - Replaced unbounded `DirectControllerPeer` Promise microtask chaining with a time-sliced FIFO queue (`5 ms` budget with macrotask yielding) and restricted full Annex-B NAL scanning in `decodeH264VideoPayload` to keyframes (O(1) framing check for delta frames) so touch input and floating UI stay responsive under high-FPS streams.
+  - Coalesced `VideoDecoder.output` canvas painting into `requestAnimationFrame` with immediate `VideoFrame.close()` on superseded frames, omitted `desynchronized: true` canvas contexts on iOS/iPadOS WebKit, and disabled heavy `backdrop-filter: blur(...)` compositing over live video on coarse-pointer devices.
+  - Guarded H.264 `decode-stall` fallback behind an actually-fed keyframe, added bounded H.264 recovery re-probing, disabled mobile/WebKit tiled decode lookahead, and bounded host tiled fallback FPS and dirty-rect strip concurrency for mobile and high-resolution clients.
+
+### Improved
+
+- **Unidirectional iOS Native Audio Bridge & Bounded Host Diagnostics** (#12):
+  - Switched `IwrAudio.enqueue` to fire-and-forget `CAPPluginReturnNone` (eliminating per-packet reverse `evaluateJavaScript` callbacks to WebKit), replaced array-heavy base64 encoding with a reusable lookup-table encoder, and added bounded overload dropping for bursty native audio packets.
+  - Added a privacy-safe, size-bounded rolling diagnostic log (`512 KiB × 2` backups max) in `iwr-host` / `iwr-desktop` recording session lifecycle events, codec switches, ABR transitions, rate-limited backpressure stalls, and audio state changes without logging credentials, tokens, IP addresses, or personal data.
+
 ## [3.1.5] - 2026-12-21
 
 ### Fixed
@@ -107,6 +123,7 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.6]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.6
 [3.1.5]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.5
 [3.1.4]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.4
 [3.1.3]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.3

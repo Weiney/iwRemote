@@ -9,7 +9,7 @@
 免账号直连 · 端到端加密 · ~12 MB 极速单文件（Windows · macOS · Linux · iOS · Android · Web）
 
 <p>
-  <a href="https://github.com/Weiney/iwRemote/releases/latest"><img src="https://img.shields.io/badge/release-v3.1.5-059669?style=flat-square" alt="Release v3.1.5" /></a>
+  <a href="https://github.com/Weiney/iwRemote/releases/latest"><img src="https://img.shields.io/badge/release-v3.1.6-059669?style=flat-square" alt="Release v3.1.6" /></a>
   <a href="https://github.com/Weiney/iwRemote/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Weiney/iwRemote/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <a href="https://github.com/Weiney/iwRemote/releases/latest"><img src="https://img.shields.io/badge/Platforms-Win%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Web-334155?style=flat-square" alt="Platforms" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="License MIT" /></a>
