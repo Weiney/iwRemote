@@ -288,6 +288,9 @@ pub const MACOS_SNUG_VENDOR_ID: u32 = 0x736e_7567;
 pub const MACOS_SNUG_REAL_VENDOR_ID: u32 = 0x534E;
 pub const MACOS_SNUG_PORTRAIT_PRODUCT_ID: u32 = 0x00F0;
 pub const MACOS_SNUG_LANDSCAPE_PRODUCT_ID: u32 = 0x00F1;
+/// EDID PNP vendor ID `GSM` (LG Electronics), historically reused by some third-party
+/// virtual display EDID templates. Must NOT unconditionally mark a display as virtual
+/// because real LG physical monitors report this exact vendor ID.
 pub const MACOS_VIRTUAL_EDID_VENDOR_ID: u32 = 0x1e6d;
 
 #[cfg(target_os = "macos")]
@@ -374,8 +377,7 @@ pub fn classify_macos_display_with_model(
         .any(|marker| lower.contains(marker))
     });
 
-    let is_virtual = !builtin
-        && (is_snug_vendor || vendor_id == MACOS_VIRTUAL_EDID_VENDOR_ID || name_matches_virtual);
+    let is_virtual = !builtin && (is_snug_vendor || name_matches_virtual);
 
     (display_name, is_virtual)
 }
@@ -547,16 +549,50 @@ mod tests {
             classify_macos_display(42, 1, false, MACOS_SNUG_VENDOR_ID, Some("   ")),
             ("Snug Display".to_string(), true)
         );
-        // Virtual EDID vendor 0x1e6d non-builtin -> virtual
+        // Real LG Electronics external monitors report EDID vendor 0x1e6d ("GSM") and MUST stay physical
         assert_eq!(
-            classify_macos_display(
+            classify_macos_display_with_model(
                 7,
                 1,
                 false,
                 MACOS_VIRTUAL_EDID_VENDOR_ID,
-                Some("Custom Screen")
+                0x5b55,
+                Some("LG UltraFine"),
             ),
-            ("Custom Screen".to_string(), true)
+            ("LG UltraFine".to_string(), false)
+        );
+        assert_eq!(
+            classify_macos_display_with_model(
+                8,
+                1,
+                false,
+                MACOS_VIRTUAL_EDID_VENDOR_ID,
+                0x7708,
+                None,
+            ),
+            ("Display 2".to_string(), false)
+        );
+        // Virtual display drivers reusing LG's 0x1e6d vendor ID are still detected via name markers
+        assert_eq!(
+            classify_macos_display_with_model(
+                9,
+                1,
+                false,
+                MACOS_VIRTUAL_EDID_VENDOR_ID,
+                0x0001,
+                Some("BetterDisplay Virtual 4K"),
+            ),
+            ("BetterDisplay Virtual 4K".to_string(), true)
+        );
+        assert_eq!(
+            classify_macos_display(
+                10,
+                1,
+                false,
+                MACOS_VIRTUAL_EDID_VENDOR_ID,
+                Some("HDMI Dummy"),
+            ),
+            ("HDMI Dummy".to_string(), true)
         );
         // Known virtual display markers (case-insensitive)
         for marker_name in [

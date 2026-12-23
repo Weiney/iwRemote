@@ -1232,7 +1232,11 @@ impl SharedHostState {
             }
         }
         let curtain = self.privacy_curtain.get();
-        let _ = curtain.local_emergency_exit();
+        let was_active = curtain.local_emergency_exit();
+        if was_active {
+            self.diag_log
+                .log_event("privacy_curtain_exit", "reason=local_emergency_exit");
+        }
         self.emit_event(HostRuntimeEvent::PrivacyCurtainChanged { enabled: false });
         self.emit_event(HostRuntimeEvent::VirtualDisplayChanged {
             status: self.virtual_display_status(),
@@ -1246,6 +1250,17 @@ impl SharedHostState {
     ) -> PrivacyCurtainPolicy {
         let curtain = self.privacy_curtain.get();
         let outcome = curtain.set_policy(policy);
+        self.diag_log.log_event(
+            "privacy_curtain_req",
+            &format!(
+                "source=host policy={policy:?} effective_policy={:?} active={} active_changed={}",
+                outcome.policy, outcome.active, outcome.active_changed
+            ),
+        );
+        if outcome.active_changed && !outcome.active {
+            self.diag_log
+                .log_event("privacy_curtain_exit", "reason=policy_change");
+        }
         if outcome.active_changed {
             self.emit_event(HostRuntimeEvent::PrivacyCurtainChanged {
                 enabled: outcome.active,
@@ -1520,6 +1535,7 @@ pub(crate) fn start_host_server(
         }),
     ));
     curtain_mgr.set_remote_input_tracker(shared.remote_input.clone());
+    curtain_mgr.set_diag_log(shared.diag_log.clone());
     shared.privacy_curtain.set(curtain_mgr);
 
     let loop_state = shared.clone();
@@ -6057,10 +6073,29 @@ fn handle_session_control(
                             return None;
                         }
                         let curtain = st.privacy_curtain.get();
+                        st.diag_log.log_event(
+                            "privacy_curtain_req",
+                            &format!(
+                                "source=client sid={sid} enabled={enabled} policy={:?}",
+                                curtain.policy()
+                            ),
+                        );
                         let (effective, changed) = curtain.set_session(&sid, enabled);
                         if *stop_rx.borrow() || st.is_shutting_down() {
                             curtain.release_session(&sid);
                             return None;
+                        }
+                        let failed_to_enable = enabled && !effective;
+                        if failed_to_enable {
+                            st.diag_log.log_event(
+                                "privacy_curtain_exit",
+                                &format!("sid={sid} reason=apply_failed"),
+                            );
+                        } else if changed && !effective {
+                            st.diag_log.log_event(
+                                "privacy_curtain_exit",
+                                &format!("sid={sid} reason=client_off"),
+                            );
                         }
                         if changed {
                             st.emit_event(HostRuntimeEvent::PrivacyCurtainChanged {
@@ -6074,14 +6109,24 @@ fn handle_session_control(
                                 Some(&sid),
                             );
                         }
-                        Some(effective)
+                        Some((effective, failed_to_enable))
                     })
                     .await;
-                    if let Ok(Some(effective)) = res {
+                    if let Ok(Some((effective, failed_to_enable))) = res {
                         send_control_msg(
                             &reply_tx,
                             &DirectControlMsg::PrivacyState { enabled: effective },
                         );
+                        if failed_to_enable {
+                            send_control_msg(
+                                &reply_tx,
+                                &DirectControlMsg::Notice {
+                                    level: NoticeLevel::Warn,
+                                    code: "privacy_curtain_failed".to_string(),
+                                    text: "无法开启隐私屏：未能成功遮蔽远端物理显示器，请检查主机显示状态后重试。".to_string(),
+                                },
+                            );
+                        }
                     }
                 });
             }
@@ -6942,6 +6987,8 @@ fn handle_session_control(
                 control_tasks.spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
                         if st.privacy_curtain.get().is_active() {
+                            st.diag_log
+                                .log_event("privacy_curtain_exit", "reason=wake_display");
                             st.trigger_local_privacy_exit();
                         }
                         st.wake_display();
@@ -9523,6 +9570,12 @@ fn cleanup_session(
     }
 
     if curtain_changed {
+        if !curtain_effective {
+            state.diag_log.log_event(
+                "privacy_curtain_exit",
+                &format!("sid={session_id} reason=disconnect"),
+            );
+        }
         state.emit_event(HostRuntimeEvent::PrivacyCurtainChanged {
             enabled: curtain_effective,
         });
@@ -9561,6 +9614,12 @@ fn release_held_curtain(st: &Arc<SharedHostState>, held_sid: Option<&str>) {
     };
     let (curtain_effective, curtain_changed) = st.privacy_curtain.get().release_session(sid);
     if curtain_changed {
+        if !curtain_effective {
+            st.diag_log.log_event(
+                "privacy_curtain_exit",
+                &format!("sid={sid} reason=disconnect_grace_expired"),
+            );
+        }
         st.emit_event(HostRuntimeEvent::PrivacyCurtainChanged {
             enabled: curtain_effective,
         });
@@ -11710,6 +11769,180 @@ mod tests {
         );
 
         state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn privacy_curtain_activation_failure_rolls_back_and_sends_notice() {
+        let diag_dir = std::env::temp_dir().join(format!(
+            "iwr-host-curtain-fail-diag-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&diag_dir);
+        let diag_path = diag_dir.join("host-diagnostics.log");
+
+        let cfg = HostServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            fake_capture: true,
+            fake_vdd: true,
+            fake_windows: true,
+            diag_log_path: Some(diag_path.clone()),
+            ..Default::default()
+        };
+        let state = start_host_server(cfg).expect("start host server");
+        state.privacy_curtain.get().set_simulated_apply_fail(true);
+
+        let sid = "sess-curtain-fail";
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (kick_tx, _kick_rx) = watch::channel(false);
+        state.upsert_session_record(
+            ActiveHostSession {
+                session_id: sid.to_string(),
+                controller: HelloClientInfo {
+                    id: "c-fail".to_string(),
+                    name: "test-client".to_string(),
+                    platform: Platform::Ios,
+                    host_fingerprint: None,
+                },
+                remote_addr: "127.0.0.1:0".to_string(),
+                mode: SessionMode::Control,
+                started_at: now_epoch_ms(),
+                state: "connected".to_string(),
+            },
+            ctrl_tx.clone(),
+            kick_tx,
+            true,
+            Permissions::default(),
+            "primary".to_string(),
+            false,
+            None,
+            None,
+            SessionAuthKind::UnattendedCredential,
+            false,
+            false,
+        );
+
+        let video_state = Arc::new(SessionVideoState {
+            session_id: sid.to_string(),
+            peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Ios,
+            session_mode: SessionMode::Control,
+            permissions: Permissions::default(),
+            active_display_id: RwLock::new("primary".to_string()),
+            active_is_virtual: AtomicBool::new(false),
+            last_announced_displays: Mutex::new(state.cached_displays()),
+            user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(false),
+            snug_switched: AtomicBool::new(false),
+            last_snug_companion: AtomicBool::new(false),
+            session_started_at: Instant::now(),
+            controller_viewport: Mutex::new(None),
+            user_overrode_quality: AtomicBool::new(false),
+            can_control: true,
+            can_terminal: true,
+            quality: RwLock::new(state.config.read().unwrap().quality.clone()),
+            tiled_codec: AtomicBool::new(false),
+            h264_codec: AtomicBool::new(false),
+            max_inflight: AtomicU32::new(MAX_INFLIGHT_VIDEO_FRAMES as u32),
+            lossless_settle: AtomicBool::new(false),
+            cursor_shape_enabled: AtomicBool::new(false),
+            text_focus_enabled: AtomicBool::new(false),
+            text_focus_gen: AtomicU64::new(0),
+            text_focus_pointer: Mutex::new(TextFocusPointerState::default()),
+            user_wants_audio: AtomicBool::new(false),
+            audio_enabled: AtomicBool::new(false),
+            sent_frame_seq: AtomicU32::new(0),
+            acked_frame_seq: AtomicU32::new(0),
+            inflight_motion: AtomicU32::new(0),
+            last_frame_pixels: AtomicU64::new(0),
+            output_scale_permille: AtomicU16::new(1000),
+            force_refresh: AtomicBool::new(false),
+            display_reconcile_epoch: AtomicU64::new(0),
+            display_commit_lock: Arc::new(Mutex::new(())),
+            screen_locked: AtomicBool::new(false),
+            last_capture_err_ms: AtomicU64::new(0),
+            last_input_wake_ms: AtomicU64::new(0),
+            capture_shot_inflight: Arc::new(AtomicUsize::new(0)),
+            wake_notify: Notify::new(),
+            auth_dialog_wake: Notify::new(),
+            abr: Mutex::new(AbrController::new()),
+        });
+        let file_state = Arc::new(Mutex::new(SessionFileState::new()));
+        let mut clipboard_image_rx = ActiveClipboardImageRx::default();
+        let (term_tx, _term_rx) = mpsc::channel(8);
+        let term_state = SessionTerminalState::new(term_tx, SessionMode::Control);
+        let active_downloads: Arc<Mutex<HashMap<String, DownloadFlowState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (bulk_tx, _bulk_rx) = mpsc::unbounded_channel();
+        let (workbench_tx, _workbench_rx) = mpsc::unbounded_channel();
+        let (display_tx, _display_rx) = mpsc::unbounded_channel();
+        let mut control_tasks = JoinSet::new();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        handle_session_control(
+            sid,
+            SessionMode::Control,
+            Permissions::default(),
+            DirectControlMsg::PrivacyCurtain { enabled: true },
+            &video_state,
+            &file_state,
+            &term_state,
+            &mut clipboard_image_rx,
+            &active_downloads,
+            &ctrl_tx,
+            &bulk_tx,
+            &workbench_tx,
+            &display_tx,
+            &mut control_tasks,
+            &stop_rx,
+            &state,
+        );
+        while let Some(res) = control_tasks.join_next().await {
+            res.expect("privacy curtain task");
+        }
+
+        assert!(
+            !state.privacy_curtain.get().is_active(),
+            "failed privacy curtain activation must roll back active state"
+        );
+        let mut saw_privacy_false = false;
+        let mut saw_failure_notice = false;
+        while let Ok(item) = ctrl_rx.try_recv() {
+            if let CtrlOutboundItem::Frame {
+                channel: CHAN_CONTROL,
+                payload,
+            } = item
+            {
+                match decode_json_slice::<DirectControlMsg>(&payload) {
+                    Ok(DirectControlMsg::PrivacyState { enabled: false }) => {
+                        saw_privacy_false = true;
+                    }
+                    Ok(DirectControlMsg::Notice {
+                        level: NoticeLevel::Warn,
+                        code,
+                        text,
+                    }) if code == "privacy_curtain_failed" && !text.is_empty() => {
+                        saw_failure_notice = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_privacy_false,
+            "failed privacy curtain request must reply with PrivacyState {{ enabled: false }}"
+        );
+        assert!(
+            saw_failure_notice,
+            "failed privacy curtain request must emit warn Notice with code privacy_curtain_failed"
+        );
+
+        let log_text = std::fs::read_to_string(&diag_path).expect("read diagnostic log");
+        assert!(log_text.contains("privacy_curtain_req"));
+        assert!(log_text.contains("privacy_curtain_exit"));
+        assert!(log_text.contains("reason=apply_failed"));
+
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(&diag_dir);
     }
 
     #[test]

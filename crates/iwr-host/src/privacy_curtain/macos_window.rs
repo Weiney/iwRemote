@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::ptr::NonNull;
+use std::ffi::c_void;
+use std::ptr::{null, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -9,9 +10,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSPanel,
     NSResponder, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
+    NSWindowCollectionBehavior, NSWindowLevel, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -19,6 +20,14 @@ use objc2_foundation::{
 
 use super::detector::{QuadClickDetector, TripleEscDetector, CURTAIN_HUD_HINT_TEXT};
 use super::guardian::{compute_guardian_layout, GuardianRect, CURTAIN_GUARDIAN_TITLE};
+
+/// `kCGAssistiveTechHighWindowLevel` (`1500`): strictly above `NSScreenSaverWindowLevel` (`1000`,
+/// where `coreautha` / screen saver panels live) while remaining below Lock Screen shielding
+/// (`CGShieldingWindowLevel`, `2147483628`) and the hardware cursor (`2147483630`).
+pub(super) const PRIVACY_CURTAIN_WINDOW_LEVEL: NSWindowLevel = 1500;
+
+const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
@@ -31,6 +40,25 @@ extern "C" {
     fn CGDisplayIsBuiltin(display: u32) -> u32;
     fn CGDisplayVendorNumber(display: u32) -> u32;
     fn CGDisplayModelNumber(display: u32) -> u32;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *const c_void);
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> bool;
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> *const c_void;
 }
 
 pub(super) struct HudViewIvars {
@@ -262,11 +290,11 @@ impl IwrPrivacyCurtainView {
 declare_class!(
     pub(super) struct IwrPrivacyCurtainWindow;
 
-    // SAFETY: [Category 8/13 — AppKit] Subclassing `NSWindow` as `MainThreadOnly` with no custom
+    // SAFETY: [Category 8/13 — AppKit] Subclassing `NSPanel` as `MainThreadOnly` with no custom
     // `Drop`; overrides `canBecomeKeyWindow`, `canBecomeMainWindow`, and `constrainFrameRect:toScreen:`.
     unsafe impl ClassType for IwrPrivacyCurtainWindow {
-        #[inherits(NSResponder, NSObject)]
-        type Super = NSWindow;
+        #[inherits(NSWindow, NSResponder, NSObject)]
+        type Super = NSPanel;
         type Mutability = mutability::MainThreadOnly;
         const NAME: &'static str = "IwrPrivacyCurtainWindow";
     }
@@ -294,56 +322,218 @@ declare_class!(
     }
 );
 
+pub(super) fn curtain_panel_style_mask() -> NSWindowStyleMask {
+    NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel
+}
+
+pub(super) fn curtain_panel_collection_behavior() -> NSWindowCollectionBehavior {
+    NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::Stationary
+        | NSWindowCollectionBehavior::FullScreenAuxiliary
+        | NSWindowCollectionBehavior::IgnoresCycle
+        | NSWindowCollectionBehavior::FullScreenDisallowsTiling
+}
+
+fn configure_panel_attributes(panel: &IwrPrivacyCurtainWindow) {
+    // SAFETY: [Category 3/8 — AppKit] Configuring non-activating `NSPanel` attributes on the
+    // verified main thread.
+    // - `setReleasedWhenClosed(false)` keeps `Retained` ownership sound across `close()`.
+    // - `setFloatingPanel(true)` + `NonactivatingPanel` + `FullScreenAuxiliary` lets WindowServer
+    //   attach the curtain onto native macOS Fullscreen Spaces even when the app is inactive.
+    // - `setHidesOnDeactivate(false)` overrides `NSPanel`'s default (`true`) so the curtain stays
+    //   visible while other apps are active.
+    // - `setCanHide(false)` prevents `Cmd+H` / `Hide Others` from hiding the curtain.
+    // - `setLevel(PRIVACY_CURTAIN_WINDOW_LEVEL)` MUST run AFTER `setFloatingPanel(true)`, because
+    //   `setFloatingPanel(true)` resets the window level to `NSFloatingWindowLevel` (3).
+    // - `isOpaque == false` with alpha 0.999 keeps `NSWindowOcclusionStateVisible` active on
+    //   underlying windows while quantizing to pure black on 8/10-bit displays.
+    unsafe {
+        panel.setReleasedWhenClosed(false);
+        panel.setFloatingPanel(true);
+        panel.setHidesOnDeactivate(false);
+        panel.setCanHide(false);
+        panel.setWorksWhenModal(true);
+        panel.setBecomesKeyOnlyIfNeeded(true);
+        panel.setOpaque(false);
+        panel.setHasShadow(false);
+        let black = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.999);
+        panel.setBackgroundColor(Some(&black));
+        panel.setIgnoresMouseEvents(true);
+        panel.setSharingType(NSWindowSharingType::NSWindowSharingNone);
+        panel.setCollectionBehavior(curtain_panel_collection_behavior());
+        panel.setLevel(PRIVACY_CURTAIN_WINDOW_LEVEL);
+    }
+    // SAFETY: [Category 8 — AppKit] `level()` reads the AppKit window level on the verified main thread.
+    debug_assert_eq!(unsafe { panel.level() }, PRIVACY_CURTAIN_WINDOW_LEVEL);
+    debug_assert!(unsafe { panel.level() } > NSScreenSaverWindowLevel);
+}
+
 impl IwrPrivacyCurtainWindow {
-    pub(super) fn new_for_screen(
-        screen: &NSScreen,
+    pub(super) fn new_for_frame(
+        frame: NSRect,
+        order_front: bool,
         mtm: MainThreadMarker,
     ) -> (Retained<Self>, Retained<IwrPrivacyCurtainView>) {
-        let frame = screen.frame();
         let this = mtm.alloc::<Self>().set_ivars(());
-        // SAFETY: [Category 8/13 — AppKit] Initializing `IwrPrivacyCurtainWindow` on the verified
-        // main thread with borderless buffered style covering `screen.frame()`.
+        // SAFETY: [Category 8/13 — AppKit] Initializing `IwrPrivacyCurtainWindow` (`NSPanel`
+        // subclass) on the verified main thread with `Borderless | NonactivatingPanel`.
         let win: Retained<Self> = unsafe {
             msg_send_id![
                 super(this),
                 initWithContentRect: frame,
-                styleMask: NSWindowStyleMask::Borderless,
+                styleMask: curtain_panel_style_mask(),
                 backing: NSBackingStoreType::NSBackingStoreBuffered,
                 defer: Bool::NO
             ]
         };
         let hud_view = IwrPrivacyCurtainView::new(frame, mtm);
-        // SAFETY: [Category 3/8 — AppKit] Configuring curtain window attributes on the main thread;
-        // `setReleasedWhenClosed(false)` keeps `Retained` ownership sound across `close()`.
-        // Using `isOpaque == false` with alpha 0.999 keeps `NSWindowOcclusionStateVisible` active
-        // on underlying windows while quantizing to pure black on 8/10-bit displays.
-        unsafe {
-            win.setReleasedWhenClosed(false);
-            win.setOpaque(false);
-            win.setHasShadow(false);
-            let black = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.999);
-            win.setBackgroundColor(Some(&black));
-            win.setContentView(Some(&hud_view));
-            win.setIgnoresMouseEvents(true);
-            win.setSharingType(NSWindowSharingType::NSWindowSharingNone);
-            win.setLevel(NSScreenSaverWindowLevel);
-            win.setCollectionBehavior(
-                NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::Stationary
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary
-                    | NSWindowCollectionBehavior::IgnoresCycle,
-            );
-            win.setFrame_display(frame, true);
-            win.orderFrontRegardless();
+        win.setContentView(Some(&hud_view));
+        configure_panel_attributes(&win);
+        win.setFrame_display(frame, order_front);
+        if order_front {
+            // SAFETY: [Category 8 — AppKit] Flushing initial black surface and ordering the
+            // non-activating panel frontmost on the verified main thread.
+            unsafe {
+                win.displayIfNeeded();
+                win.orderFrontRegardless();
+            }
         }
         (win, hud_view)
     }
 
+    pub(super) fn new_for_screen(
+        screen: &NSScreen,
+        mtm: MainThreadMarker,
+    ) -> (Retained<Self>, Retained<IwrPrivacyCurtainView>) {
+        Self::new_for_frame(screen.frame(), true, mtm)
+    }
+
+    pub(super) fn reassert_front(&self) {
+        // SAFETY: [Category 8 — AppKit] Re-asserting panel level and front-most ordering on the
+        // verified main thread after Space transitions or display wake events.
+        unsafe {
+            self.setLevel(PRIVACY_CURTAIN_WINDOW_LEVEL);
+            self.displayIfNeeded();
+            self.orderFrontRegardless();
+        }
+    }
+
+    pub(super) fn is_effective_on_active_space(&self) -> bool {
+        // SAFETY: [Category 8 — AppKit] `isOnActiveSpace()` queries Space membership on the main thread.
+        self.isVisible() && unsafe { self.isOnActiveSpace() }
+    }
+
     pub(super) fn window_id(&self) -> Option<u32> {
         // SAFETY: [Category 8 — AppKit] Reading `windowNumber` (`NSInteger`) on an initialized
-        // `NSWindow` subclass on the main thread.
+        // `NSPanel` subclass on the main thread.
         let num: isize = unsafe { msg_send![self, windowNumber] };
         u32::try_from(num).ok().filter(|&id| id > 0)
+    }
+}
+
+/// Queries CoreGraphics (`CGWindowListCopyWindowInfo`) for `kCGWindowIsOnscreen` on a single `wid`.
+/// Returns `None` if WindowServer metadata is unavailable (e.g. headless runner).
+pub(super) fn cg_window_is_onscreen(wid: u32) -> Option<bool> {
+    if wid == 0 {
+        return None;
+    }
+    // SAFETY: [Category 8/12 — FFI] `CGWindowListCopyWindowInfo` returns a +1 retained `CFArrayRef`
+    // (or NULL) that is released before returning.
+    unsafe {
+        let list = CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, wid);
+        if list.is_null() {
+            return None;
+        }
+        let result = if CFArrayGetCount(list) <= 0 {
+            None
+        } else {
+            let dict = CFArrayGetValueAtIndex(list, 0);
+            if dict.is_null() {
+                None
+            } else {
+                const KEY: &[u8] = b"kCGWindowIsOnscreen";
+                let cf_key = CFStringCreateWithBytes(
+                    null(),
+                    KEY.as_ptr(),
+                    KEY.len() as isize,
+                    CF_STRING_ENCODING_UTF8,
+                    0,
+                );
+                if cf_key.is_null() {
+                    None
+                } else {
+                    let val = CFDictionaryGetValue(dict, cf_key);
+                    CFRelease(cf_key);
+                    if val.is_null() {
+                        Some(false)
+                    } else if CFGetTypeID(val) == CFBooleanGetTypeID() {
+                        Some(CFBooleanGetValue(val))
+                    } else {
+                        Some(false)
+                    }
+                }
+            }
+        };
+        CFRelease(list);
+        result
+    }
+}
+
+pub(super) struct WorkspaceObservers {
+    center: Retained<AnyObject>,
+    tokens: Vec<Retained<AnyObject>>,
+}
+
+pub(super) fn install_workspace_observers(
+    on_active_space_change: Arc<dyn Fn() + Send + Sync>,
+    on_screens_did_wake: Arc<dyn Fn() + Send + Sync>,
+) -> Option<WorkspaceObservers> {
+    let ws_cls = AnyClass::get("NSWorkspace")?;
+    // SAFETY: [Category 8 — AppKit] Accessing `NSWorkspace.sharedWorkspace.notificationCenter` and
+    // registering block observers on the verified main thread.
+    unsafe {
+        let workspace: Option<Retained<AnyObject>> = msg_send_id![ws_cls, sharedWorkspace];
+        let workspace = workspace?;
+        let center: Option<Retained<AnyObject>> = msg_send_id![&*workspace, notificationCenter];
+        let center = center?;
+
+        let mut tokens = Vec::with_capacity(2);
+        for (name, cb) in [
+            (
+                "NSWorkspaceActiveSpaceDidChangeNotification",
+                on_active_space_change,
+            ),
+            ("NSWorkspaceScreensDidWakeNotification", on_screens_did_wake),
+        ] {
+            let ns_name = NSString::from_str(name);
+            let block = RcBlock::new(move |_note: NonNull<AnyObject>| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cb();
+                }));
+            });
+            let nil_obj: Option<&AnyObject> = None;
+            let nil_queue: Option<&AnyObject> = None;
+            let token: Option<Retained<AnyObject>> = msg_send_id![
+                &*center,
+                addObserverForName: &*ns_name,
+                object: nil_obj,
+                queue: nil_queue,
+                usingBlock: &*block
+            ];
+            if let Some(tok) = token {
+                tokens.push(tok);
+            }
+        }
+        Some(WorkspaceObservers { center, tokens })
+    }
+}
+
+pub(super) fn remove_workspace_observers(observers: WorkspaceObservers) {
+    // SAFETY: [Category 8/12 — AppKit] Removing observer tokens previously registered on `center`.
+    unsafe {
+        for token in observers.tokens {
+            let _: () = msg_send![&*observers.center, removeObserver: &*token];
+        }
     }
 }
 
