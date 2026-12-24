@@ -1705,26 +1705,26 @@ pub(crate) fn start_host_server(
             match ev {
                 iwr_input::Win32InputDiagEvent::UipiDenied {
                     win32_error,
-                    fallback_used,
-                    fallback_succeeded,
+                    fallback_attempted,
+                    fallback_ok,
                 } => {
                     st.diag_log.log_event_rate_limited(
                         "win32_uipi_denied",
                         Duration::from_secs(10),
                         "win32_input_uipi_denied",
                         &format!(
-                            "win32_error={win32_error} fallback_used={fallback_used} fallback_ok={fallback_succeeded}"
+                            "win32_error={win32_error} fallback_attempted={fallback_attempted} fallback_ok={fallback_ok}"
                         ),
                     );
-                    if fallback_used && fallback_succeeded {
+                    if fallback_attempted && fallback_ok {
                         st.diag_log.log_event_rate_limited(
                             "win32_worker_fallback",
                             Duration::from_secs(30),
                             "win32_input_worker_fallback",
-                            &format!("reason=uipi win32_error={win32_error} ok=true"),
+                            &format!("uipi=true win32_error={win32_error} ok=true"),
                         );
                     }
-                    if !fallback_succeeded && !st.uipi_notice_sent.swap(true, Ordering::AcqRel) {
+                    if !fallback_ok && !st.uipi_notice_sent.swap(true, Ordering::AcqRel) {
                         st.broadcast_control(
                             &DirectControlMsg::Notice {
                                 level: NoticeLevel::Warn,
@@ -1735,32 +1735,20 @@ pub(crate) fn start_host_server(
                         );
                     }
                 }
-                iwr_input::Win32InputDiagEvent::SendInputFailed {
-                    expected,
-                    sent,
-                    win32_error,
-                } => {
+                iwr_input::Win32InputDiagEvent::SendInputError { win32_error } => {
                     st.diag_log.log_event_rate_limited(
                         "win32_send_input_failed",
                         Duration::from_secs(10),
                         "win32_send_input_error",
-                        &format!("expected={expected} sent={sent} win32_error={win32_error}"),
+                        &format!("win32_error={win32_error}"),
                     );
                 }
-                iwr_input::Win32InputDiagEvent::WorkerFallbackUsed { reason } => {
+                iwr_input::Win32InputDiagEvent::WorkerFallbackUsed { uipi, ok } => {
                     st.diag_log.log_event_rate_limited(
                         "win32_worker_fallback_used",
                         Duration::from_secs(30),
                         "win32_input_worker_fallback",
-                        &format!("reason={reason}"),
-                    );
-                }
-                iwr_input::Win32InputDiagEvent::LockedHintResetFromWorker => {
-                    st.diag_log.log_event_rate_limited(
-                        "win32_locked_hint_reset",
-                        Duration::from_secs(5),
-                        "win32_locked_hint_reset",
-                        "source=worker_rejected_unlocked",
+                        &format!("uipi={uipi} ok={ok}"),
                     );
                 }
             }
