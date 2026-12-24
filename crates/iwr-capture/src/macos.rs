@@ -53,13 +53,17 @@ pub fn macos_set_privacy_curtain_windows(entries: Vec<(u32, u32)>) {
     PRIVACY_CURTAIN_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
-pub(super) fn current_curtain_snapshot() -> (u64, Vec<u32>) {
+pub(super) fn current_curtain_snapshot_for_display(cg_id: CGDirectDisplayID) -> (u64, Vec<u32>) {
     let Some(lock) = PRIVACY_CURTAIN_WINDOWS.get() else {
         return (PRIVACY_CURTAIN_EPOCH.load(Ordering::Acquire), Vec::new());
     };
     let guard = lock.read().unwrap_or_else(|e| e.into_inner());
     let epoch = PRIVACY_CURTAIN_EPOCH.load(Ordering::Acquire);
-    let ids = guard.iter().map(|(_, wid)| *wid).collect();
+    let ids = guard
+        .iter()
+        .filter(|(disp, _)| *disp == cg_id)
+        .map(|(_, wid)| *wid)
+        .collect();
     (epoch, ids)
 }
 
@@ -884,16 +888,25 @@ mod tests {
     }
 
     #[test]
-    fn privacy_curtain_snapshot_increments_epoch_and_tracks_window_ids() {
-        let (e0, _) = current_curtain_snapshot();
+    fn privacy_curtain_snapshot_filters_per_display_and_increments_epoch() {
+        let (e0, _) = current_curtain_snapshot_for_display(1);
         macos_set_privacy_curtain_windows(vec![(1, 1001), (2, 2002)]);
-        let (e1, ids1) = current_curtain_snapshot();
-        assert!(e1 > e0);
-        assert_eq!(ids1, vec![1001, 2002]);
+        let (e1_d1, ids_d1) = current_curtain_snapshot_for_display(1);
+        let (e1_d2, ids_d2) = current_curtain_snapshot_for_display(2);
+        let (e1_vd, ids_vd) = current_curtain_snapshot_for_display(327);
+        assert!(e1_d1 > e0);
+        assert_eq!(e1_d1, e1_d2);
+        assert_eq!(e1_d1, e1_vd);
+        assert_eq!(ids_d1, vec![1001]);
+        assert_eq!(ids_d2, vec![2002]);
+        assert!(
+            ids_vd.is_empty(),
+            "virtual display without a curtain window must not inherit physical curtain IDs"
+        );
 
         macos_set_privacy_curtain_windows(Vec::new());
-        let (e2, ids2) = current_curtain_snapshot();
-        assert!(e2 > e1);
+        let (e2, ids2) = current_curtain_snapshot_for_display(1);
+        assert!(e2 > e1_d1);
         assert!(ids2.is_empty());
     }
 }

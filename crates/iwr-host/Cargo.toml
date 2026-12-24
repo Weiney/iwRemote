@@ -37,6 +37,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSEvent",
     "NSGraphics",
     "NSImageRep",
+    "NSPanel",
     "NSPasteboard",
     "NSResponder",
     "NSScreen",

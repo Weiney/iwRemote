@@ -13,18 +13,23 @@ use super::macos_sck_ffi::{
     build_stream_config, request_content_filter, sck_class, DispatchQueueGuard, FilterResult,
     IwrSckStreamOutput, SckFrameSlot, SendRetained,
 };
-use super::{current_curtain_snapshot, screen_capture_permitted};
+use super::{current_curtain_snapshot_for_display, screen_capture_permitted};
 use crate::{CaptureFrameStatus, NativeCaptureOutcome, NativePixelFrame, RawRgbaFrame};
 
 #[link(name = "ScreenCaptureKit", kind = "framework")]
 extern "C" {}
 
 const CURTAIN_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+const CURTAIN_SYNC_MAX_UNMATCHED_RETRIES: u32 = 3;
+const CURTAIN_SYNC_RETRY_BACKOFF: Duration = Duration::from_millis(120);
 
 #[derive(Default)]
 struct CurtainSyncState {
     in_flight_since: Option<Instant>,
     completed: Option<(u64, bool, bool)>,
+    retry_epoch: u64,
+    unmatched_attempts: u32,
+    next_retry_at: Option<Instant>,
 }
 
 type CurtainSync = Mutex<CurtainSyncState>;
@@ -76,6 +81,7 @@ struct ActiveSckStream {
     _queue: DispatchQueueGuard,
     slot: Arc<SckFrameSlot>,
     applied_curtain_epoch: u64,
+    applied_curtain_ids: Vec<u32>,
     curtain_sync: Arc<CurtainSync>,
 }
 
@@ -117,26 +123,70 @@ fn set_curtain_done(sync: &CurtainSync, epoch: u64, matched: bool, ok: bool) {
 fn check_or_begin_curtain_sync(
     sync: &mut CurtainSyncState,
     applied_curtain_epoch: &mut u64,
+    applied_curtain_ids: &mut Vec<u32>,
     curtain_epoch: u64,
     curtain_ids: &[u32],
     now: Instant,
 ) -> Result<bool, String> {
+    if sync.retry_epoch != curtain_epoch {
+        sync.retry_epoch = curtain_epoch;
+        sync.unmatched_attempts = 0;
+        sync.next_retry_at = None;
+    }
     if let Some(started_at) = sync.in_flight_since {
         if now.saturating_duration_since(started_at) <= CURTAIN_SYNC_TIMEOUT {
             return Err("sck_filter_updating".to_string());
         }
         // ScreenCaptureKit dropped the completion callback (e.g. during display teardown);
-        // clear the stale flag so capture proceeds normally.
+        // clear the stale flag and apply bounded retry/backoff so capture proceeds normally.
         sync.in_flight_since = None;
+        sync.unmatched_attempts = sync.unmatched_attempts.saturating_add(1);
+        if sync.unmatched_attempts >= CURTAIN_SYNC_MAX_UNMATCHED_RETRIES {
+            *applied_curtain_epoch = curtain_epoch;
+            *applied_curtain_ids = curtain_ids.to_vec();
+            sync.next_retry_at = None;
+        } else {
+            sync.next_retry_at = Some(now + CURTAIN_SYNC_RETRY_BACKOFF * sync.unmatched_attempts);
+        }
         return Ok(false);
     }
     if let Some((done_epoch, all_matched, ok)) = sync.completed.take() {
-        if ok && done_epoch == curtain_epoch && (curtain_ids.is_empty() || all_matched) {
-            *applied_curtain_epoch = done_epoch;
+        if done_epoch == curtain_epoch {
+            if ok && (curtain_ids.is_empty() || all_matched) {
+                *applied_curtain_epoch = done_epoch;
+                *applied_curtain_ids = curtain_ids.to_vec();
+                sync.unmatched_attempts = 0;
+                sync.next_retry_at = None;
+                return Ok(false);
+            }
+            sync.unmatched_attempts = sync.unmatched_attempts.saturating_add(1);
+            if sync.unmatched_attempts >= CURTAIN_SYNC_MAX_UNMATCHED_RETRIES {
+                // Bounded retry cap reached (e.g. `NSWindowSharingNone` window omitted by
+                // `SCShareableContent`): accept this epoch so SCK never spins in
+                // `sck_filter_updating` or downgrades zero-copy H.264.
+                *applied_curtain_epoch = done_epoch;
+                *applied_curtain_ids = curtain_ids.to_vec();
+                sync.next_retry_at = None;
+            } else {
+                sync.next_retry_at =
+                    Some(now + CURTAIN_SYNC_RETRY_BACKOFF * sync.unmatched_attempts);
+            }
             return Ok(false);
         }
     }
+    if *applied_curtain_ids == curtain_ids {
+        // Curtain changes on OTHER displays (e.g. physical monitor while streaming a virtual
+        // display) do not affect this display's SCContentFilter.
+        *applied_curtain_epoch = curtain_epoch;
+        sync.unmatched_attempts = 0;
+        sync.next_retry_at = None;
+        return Ok(false);
+    }
+    if sync.next_retry_at.is_some_and(|until| now < until) {
+        return Ok(false);
+    }
     sync.in_flight_since = Some(now);
+    sync.next_retry_at = None;
     Ok(true)
 }
 
@@ -275,7 +325,7 @@ fn start_sck_stream(
     target: SckCaptureTarget,
     global_frame_seq: Arc<AtomicU64>,
 ) -> Result<ActiveSckStream, String> {
-    let (curtain_epoch, curtain_ids) = current_curtain_snapshot();
+    let (curtain_epoch, curtain_ids) = current_curtain_snapshot_for_display(target.cg_id);
     let (filter, all_curtain_matched) = fetch_initial_filter(target.cg_id, &curtain_ids)?;
     let cfg = build_stream_config(target)?;
     let stream_cls = sck_class("SCStream")?;
@@ -333,6 +383,19 @@ fn start_sck_stream(
     }
     drop(state);
 
+    let initial_matched = curtain_ids.is_empty() || all_curtain_matched;
+    let initial_sync_state = if initial_matched {
+        CurtainSyncState::default()
+    } else {
+        CurtainSyncState {
+            in_flight_since: None,
+            completed: None,
+            retry_epoch: curtain_epoch,
+            unmatched_attempts: 1,
+            next_retry_at: Some(Instant::now() + CURTAIN_SYNC_RETRY_BACKOFF),
+        }
+    };
+
     Ok(ActiveSckStream {
         target,
         stream: SendRetained(stream),
@@ -340,12 +403,17 @@ fn start_sck_stream(
         _delegate: delegate,
         _queue: queue,
         slot,
-        applied_curtain_epoch: if curtain_ids.is_empty() || all_curtain_matched {
+        applied_curtain_epoch: if initial_matched {
             curtain_epoch
         } else {
             curtain_epoch.wrapping_sub(1)
         },
-        curtain_sync: Arc::new(Mutex::new(CurtainSyncState::default())),
+        applied_curtain_ids: if initial_matched {
+            curtain_ids
+        } else {
+            Vec::new()
+        },
+        curtain_sync: Arc::new(Mutex::new(initial_sync_state)),
     })
 }
 
@@ -378,7 +446,7 @@ fn sync_mid_session_updates(
         stream.target.max_fps = target.max_fps;
     }
 
-    let (curtain_epoch, curtain_ids) = current_curtain_snapshot();
+    let (curtain_epoch, curtain_ids) = current_curtain_snapshot_for_display(stream.target.cg_id);
     if curtain_epoch == stream.applied_curtain_epoch {
         return Ok(());
     }
@@ -387,6 +455,7 @@ fn sync_mid_session_updates(
         check_or_begin_curtain_sync(
             &mut sync,
             &mut stream.applied_curtain_epoch,
+            &mut stream.applied_curtain_ids,
             curtain_epoch,
             &curtain_ids,
             Instant::now(),
@@ -449,11 +518,19 @@ mod tests {
     fn curtain_sync_clears_stale_in_flight_flag_after_deadline() {
         let mut state = CurtainSyncState::default();
         let mut applied_epoch = 0u64;
+        let mut applied_ids: Vec<u32> = Vec::new();
         let t0 = Instant::now();
 
         // Initiates in-flight sync
         assert_eq!(
-            check_or_begin_curtain_sync(&mut state, &mut applied_epoch, 1, &[42], t0),
+            check_or_begin_curtain_sync(
+                &mut state,
+                &mut applied_epoch,
+                &mut applied_ids,
+                1,
+                &[42],
+                t0,
+            ),
             Ok(true)
         );
         assert!(state.in_flight_since.is_some());
@@ -463,6 +540,7 @@ mod tests {
             check_or_begin_curtain_sync(
                 &mut state,
                 &mut applied_epoch,
+                &mut applied_ids,
                 1,
                 &[42],
                 t0 + Duration::from_millis(1500),
@@ -475,6 +553,7 @@ mod tests {
             check_or_begin_curtain_sync(
                 &mut state,
                 &mut applied_epoch,
+                &mut applied_ids,
                 1,
                 &[42],
                 t0 + Duration::from_secs(3),
@@ -482,5 +561,102 @@ mod tests {
             Ok(false)
         );
         assert!(state.in_flight_since.is_none());
+    }
+
+    #[test]
+    fn curtain_sync_skips_filter_update_when_target_display_ids_unchanged() {
+        let mut state = CurtainSyncState::default();
+        let mut applied_epoch = 0u64;
+        let mut applied_ids: Vec<u32> = Vec::new();
+        let t0 = Instant::now();
+
+        // Curtain enabled on another display -> this display still has empty curtain_ids.
+        assert_eq!(
+            check_or_begin_curtain_sync(
+                &mut state,
+                &mut applied_epoch,
+                &mut applied_ids,
+                5,
+                &[],
+                t0,
+            ),
+            Ok(false)
+        );
+        assert_eq!(applied_epoch, 5);
+        assert!(applied_ids.is_empty());
+        assert!(state.in_flight_since.is_none());
+    }
+
+    #[test]
+    fn curtain_sync_bounds_unmatched_retries_and_resets_on_new_epoch() {
+        let mut state = CurtainSyncState::default();
+        let mut applied_epoch = 0u64;
+        let mut applied_ids: Vec<u32> = Vec::new();
+        let mut now = Instant::now();
+
+        for attempt in 1..=CURTAIN_SYNC_MAX_UNMATCHED_RETRIES {
+            assert_eq!(
+                check_or_begin_curtain_sync(
+                    &mut state,
+                    &mut applied_epoch,
+                    &mut applied_ids,
+                    1,
+                    &[99],
+                    now,
+                ),
+                Ok(true),
+                "attempt {attempt} should dispatch SCK filter query"
+            );
+            // Simulate SCShareableContent completion with all_matched = false.
+            state.in_flight_since = None;
+            state.completed = Some((1, false, true));
+            assert_eq!(
+                check_or_begin_curtain_sync(
+                    &mut state,
+                    &mut applied_epoch,
+                    &mut applied_ids,
+                    1,
+                    &[99],
+                    now + Duration::from_millis(5),
+                ),
+                Ok(false)
+            );
+            if attempt < CURTAIN_SYNC_MAX_UNMATCHED_RETRIES {
+                assert_ne!(applied_epoch, 1, "should not give up before retry cap");
+                // During backoff window, do not dispatch again or return Err.
+                assert_eq!(
+                    check_or_begin_curtain_sync(
+                        &mut state,
+                        &mut applied_epoch,
+                        &mut applied_ids,
+                        1,
+                        &[99],
+                        now + Duration::from_millis(10),
+                    ),
+                    Ok(false)
+                );
+                now += Duration::from_secs(1);
+            }
+        }
+
+        // After hitting retry cap, epoch is accepted so SCK never spins in `sck_filter_updating`.
+        assert_eq!(applied_epoch, 1);
+        assert_eq!(applied_ids, vec![99]);
+
+        // A newer epoch with different curtain IDs resets retry state and starts fresh.
+        now += Duration::from_secs(1);
+        assert_eq!(
+            check_or_begin_curtain_sync(
+                &mut state,
+                &mut applied_epoch,
+                &mut applied_ids,
+                2,
+                &[100],
+                now,
+            ),
+            Ok(true)
+        );
+        assert_eq!(state.retry_epoch, 2);
+        assert_eq!(state.unmatched_attempts, 0);
     }
 }

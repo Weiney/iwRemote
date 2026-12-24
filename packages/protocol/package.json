@@ -1,6 +1,6 @@
 {
   "name": "@iwr/protocol",
-  "version": "3.1.6",
+  "version": "3.1.7",
   "private": true,
   "type": "module",
   "description": "iwRemote v3 wire protocol, X25519/Ed25519/ChaCha20-Poly1305 crypto, and iwr:// deep-link parser",

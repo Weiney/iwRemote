@@ -20,10 +20,14 @@ mod win32_overlay;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(windows)]
 use std::sync::mpsc;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use iwr_protocol::PrivacyCurtainPolicy;
+
+use crate::diag_log::DiagnosticLogger;
 
 pub use detector::{
     QuadClickDetector, TripleEscDetector, QUAD_CLICK_REQUIRED, QUAD_CLICK_WINDOW_MS,
@@ -168,6 +172,8 @@ impl CurtainState {
 
 pub struct PrivacyCurtainManager {
     simulated: bool,
+    #[cfg(test)]
+    simulated_apply_fail: AtomicBool,
     state: Mutex<CurtainState>,
     os_sync_lock: Mutex<()>,
     desired_target: Arc<DesiredCurtainTarget>,
@@ -240,6 +246,8 @@ impl PrivacyCurtainManager {
 
         let mgr = Self {
             simulated: use_sim,
+            #[cfg(test)]
+            simulated_apply_fail: AtomicBool::new(false),
             state: Mutex::new(CurtainState::default()),
             os_sync_lock: Mutex::new(()),
             desired_target,
@@ -262,6 +270,20 @@ impl PrivacyCurtainManager {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = tracker;
+    }
+
+    pub fn set_diag_log(&self, diag_log: Arc<DiagnosticLogger>) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref driver) = self.macos_driver {
+            driver.set_diag_log(diag_log);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = diag_log;
+    }
+
+    #[cfg(test)]
+    pub fn set_simulated_apply_fail(&self, fail: bool) {
+        self.simulated_apply_fail.store(fail, Ordering::Release);
     }
 
     pub fn is_supported(&self) -> bool {
@@ -664,6 +686,10 @@ impl PrivacyCurtainManager {
     fn sync_os_curtain_driver(&self, enabled: bool) -> bool {
         if self.simulated {
             let _ = self.desired_target.begin_sync(enabled);
+            #[cfg(test)]
+            if enabled && self.simulated_apply_fail.load(Ordering::Acquire) {
+                return false;
+            }
             return enabled;
         }
         #[cfg(windows)]
@@ -1216,5 +1242,27 @@ mod tests {
             !target.should_apply_disable(e2),
             "stale disable epoch must NOT clobber newer active enable"
         );
+    }
+
+    #[test]
+    fn privacy_curtain_driver_apply_failure_rolls_back_session_and_policy_state() {
+        let mgr = PrivacyCurtainManager::new(true, Arc::new(|| {}));
+        mgr.set_simulated_apply_fail(true);
+
+        assert_eq!(mgr.set_session("sess-fail", true), (false, false));
+        assert!(!mgr.is_active());
+        assert!(!mgr.is_session_effective("sess-fail"));
+        assert_eq!(mgr.session_privacy_snapshot("sess-fail").1, Some(false));
+
+        // Always policy with an active control session rolls back to Off if driver cannot apply.
+        let outcome = mgr.set_policy(PrivacyCurtainPolicy::Always);
+        assert_eq!(outcome.policy, PrivacyCurtainPolicy::Off);
+        assert!(!outcome.active);
+        assert!(!mgr.is_active());
+
+        // Once driver recovers, enabling succeeds normally.
+        mgr.set_simulated_apply_fail(false);
+        assert_eq!(mgr.set_session("sess-fail", true), (true, true));
+        assert!(mgr.is_active());
     }
 }

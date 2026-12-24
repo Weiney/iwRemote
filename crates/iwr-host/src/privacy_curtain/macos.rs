@@ -9,12 +9,15 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2_foundation::MainThreadMarker;
 
+use crate::diag_log::DiagnosticLogger;
+
 use super::detector::CURTAIN_HUD_DURATION_MS;
 use super::guardian::GUARDIAN_DRIFT_STEP_SECS;
 use super::macos_tap::MacosTapController;
 use super::macos_window::{
-    enumerate_physical_screens, install_local_esc_monitor, remove_local_esc_monitor,
-    IwrPrivacyCurtainView, IwrPrivacyCurtainWindow, LocalEscMonitors,
+    cg_window_is_onscreen, enumerate_physical_screens, install_local_esc_monitor,
+    install_workspace_observers, remove_local_esc_monitor, remove_workspace_observers,
+    IwrPrivacyCurtainView, IwrPrivacyCurtainWindow, LocalEscMonitors, WorkspaceObservers,
 };
 use super::presence::{raw_os_hid_idle_secs_f64, RemoteInputTracker};
 use super::DesiredCurtainTarget;
@@ -69,10 +72,13 @@ type CurtainWindowPair = (
 struct MainCurtainState {
     active: bool,
     windows: Vec<CurtainWindowPair>,
+    screen_ids: Vec<u32>,
     local_monitor: Option<LocalEscMonitors>,
+    workspace_observers: Option<WorkspaceObservers>,
     reconfig_registered: bool,
     tap: Option<Arc<MacosTapController>>,
     on_local_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+    diag_log: Option<Arc<DiagnosticLogger>>,
     hud_visible: bool,
     hud_deadline: Option<Instant>,
     hud_timer_scheduled: bool,
@@ -252,13 +258,30 @@ unsafe extern "C" fn display_reconfig_cb(_display: u32, flags: u32, _user_info: 
 extern "C" fn reconcile_main_trampoline(_ctx: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
         if let Some(mtm) = MainThreadMarker::new() {
-            reconcile_on_main(mtm);
+            reconcile_on_main_with_reason(mtm, "display_reconfig");
+        }
+    });
+}
+
+extern "C" fn workspace_space_change_trampoline(_ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            reassert_or_reconcile_on_main(mtm, "active_space_change");
+        }
+    });
+}
+
+extern "C" fn workspace_screens_wake_trampoline(_ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            reassert_or_reconcile_on_main(mtm, "screens_did_wake");
         }
     });
 }
 
 fn close_windows_on_main(windows: &mut Vec<CurtainWindowPair>) {
     for (win, _) in windows.drain(..) {
+        win.orderOut(None);
         win.close();
     }
 }
@@ -271,11 +294,16 @@ fn teardown_on_main() {
         st.hud_visible = false;
         st.hud_deadline = None;
         st.drift_step = 0;
+        st.screen_ids.clear();
         close_windows_on_main(&mut st.windows);
         if let Some(mon) = st.local_monitor.take() {
             remove_local_esc_monitor(mon);
         }
+        if let Some(obs) = st.workspace_observers.take() {
+            remove_workspace_observers(obs);
+        }
         st.on_local_exit = None;
+        st.diag_log = None;
         let reg = std::mem::replace(&mut st.reconfig_registered, false);
         (st.tap.take(), reg, st.poll_stop.take())
     });
@@ -293,28 +321,160 @@ fn teardown_on_main() {
     }
 }
 
-fn build_windows_on_main(mtm: MainThreadMarker) -> (Vec<CurtainWindowPair>, Vec<(u32, u32)>) {
+fn build_windows_on_main(
+    mtm: MainThreadMarker,
+) -> (Vec<CurtainWindowPair>, Vec<(u32, u32)>, Vec<u32>) {
     autoreleasepool(|_| {
         let mut windows = Vec::new();
         let mut pairs = Vec::new();
+        let mut screen_ids = Vec::new();
         for (cg_id, screen) in enumerate_physical_screens(mtm) {
+            screen_ids.push(cg_id);
             let (win, view) = IwrPrivacyCurtainWindow::new_for_screen(&screen, mtm);
             if let Some(wid) = win.window_id() {
                 pairs.push((cg_id, wid));
             }
             windows.push((win, view));
         }
-        (windows, pairs)
+        (windows, pairs, screen_ids)
     })
 }
 
-fn reconcile_on_main(mtm: MainThreadMarker) {
-    let still_active = MAIN_STATE.with(|cell| cell.borrow().active);
+pub(super) fn is_curtain_activation_effective(
+    window_count: usize,
+    on_active_space_count: usize,
+    cg_checked_count: usize,
+    cg_onscreen_count: usize,
+) -> bool {
+    if window_count == 0 || on_active_space_count == 0 {
+        return false;
+    }
+    if cg_checked_count > 0 && cg_onscreen_count == 0 {
+        return false;
+    }
+    true
+}
+
+struct CurtainVerificationReport {
+    effective: bool,
+    on_active_space: usize,
+    cg_checked: usize,
+    cg_onscreen: usize,
+}
+
+fn verify_windows_effective_on_main(
+    windows: &[CurtainWindowPair],
+    pairs: &[(u32, u32)],
+) -> CurtainVerificationReport {
+    let measure = || {
+        let on_active_space = windows
+            .iter()
+            .filter(|(win, _)| win.is_effective_on_active_space())
+            .count();
+        let mut cg_checked = 0usize;
+        let mut cg_onscreen = 0usize;
+        for &(_, wid) in pairs {
+            if let Some(is_onscreen) = cg_window_is_onscreen(wid) {
+                cg_checked += 1;
+                if is_onscreen {
+                    cg_onscreen += 1;
+                }
+            }
+        }
+        (on_active_space, cg_checked, cg_onscreen)
+    };
+
+    let (mut on_active_space, mut cg_checked, mut cg_onscreen) = measure();
+    if on_active_space < windows.len() || (cg_checked > 0 && cg_onscreen == 0) {
+        for (win, _) in windows {
+            win.reassert_front();
+        }
+        (on_active_space, cg_checked, cg_onscreen) = measure();
+    }
+
+    let effective = is_curtain_activation_effective(
+        windows.len(),
+        on_active_space,
+        cg_checked,
+        cg_onscreen,
+    );
+    CurtainVerificationReport {
+        effective,
+        on_active_space,
+        cg_checked,
+        cg_onscreen,
+    }
+}
+
+fn reassert_or_reconcile_on_main(mtm: MainThreadMarker, reason: &str) {
+    let (active, prev_screen_ids, diag_log) = MAIN_STATE.with(|cell| {
+        let st = cell.borrow();
+        (st.active, st.screen_ids.clone(), st.diag_log.clone())
+    });
+    if !active {
+        return;
+    }
+    let current_screen_ids: Vec<u32> = enumerate_physical_screens(mtm)
+        .into_iter()
+        .map(|(cg_id, _)| cg_id)
+        .collect();
+    if current_screen_ids != prev_screen_ids {
+        reconcile_on_main_with_reason(mtm, reason);
+        return;
+    }
+    let (win_count, on_active_space) = MAIN_STATE.with(|cell| {
+        let st = cell.borrow();
+        if !st.active {
+            return (0, 0);
+        }
+        for (win, _) in &st.windows {
+            win.reassert_front();
+        }
+        let on_space = st
+            .windows
+            .iter()
+            .filter(|(win, _)| win.is_effective_on_active_space())
+            .count();
+        (st.windows.len(), on_space)
+    });
+    if win_count == 0 || on_active_space < win_count {
+        reconcile_on_main_with_reason(mtm, reason);
+        return;
+    }
+    if let Some(ref log) = diag_log {
+        log.log_event(
+            "privacy_curtain_reconcile",
+            &format!("reason={reason} windows={win_count} on_active_space={on_active_space} rebuilt=false"),
+        );
+    }
+}
+
+fn reconcile_on_main_with_reason(mtm: MainThreadMarker, reason: &str) {
+    let (still_active, diag_log) = MAIN_STATE.with(|cell| {
+        let st = cell.borrow();
+        (st.active, st.diag_log.clone())
+    });
     if !still_active {
         return;
     }
-    let (next_windows, pairs) = build_windows_on_main(mtm);
-    if next_windows.is_empty() {
+    let (next_windows, pairs, next_screen_ids) = build_windows_on_main(mtm);
+    let verify = verify_windows_effective_on_main(&next_windows, &pairs);
+    if !verify.effective {
+        let mut failed_windows = next_windows;
+        close_windows_on_main(&mut failed_windows);
+        if let Some(ref log) = diag_log {
+            log.log_event(
+                "privacy_curtain_reconcile",
+                &format!(
+                    "reason={reason} windows={} on_active_space={} cg_onscreen={}/{} rebuilt=true ok=false",
+                    next_screen_ids.len(),
+                    verify.on_active_space,
+                    verify.cg_onscreen,
+                    verify.cg_checked
+                ),
+            );
+            log.log_event("privacy_curtain_exit", &format!("reason={reason}_failed"));
+        }
         let exit_cb = MAIN_STATE.with(|cell| cell.borrow().on_local_exit.clone());
         teardown_on_main();
         if let Some(cb) = exit_cb {
@@ -322,6 +482,7 @@ fn reconcile_on_main(mtm: MainThreadMarker) {
         }
         return;
     }
+    let next_win_count = next_windows.len();
     let updated = MAIN_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         if !st.active {
@@ -341,10 +502,22 @@ fn reconcile_on_main(mtm: MainThreadMarker) {
         }
         close_windows_on_main(&mut st.windows);
         st.windows = next_windows;
+        st.screen_ids = next_screen_ids;
         true
     });
     if updated {
         iwr_capture::macos_set_privacy_curtain_windows(pairs);
+        if let Some(ref log) = diag_log {
+            log.log_event(
+                "privacy_curtain_reconcile",
+                &format!(
+                    "reason={reason} windows={next_win_count} on_active_space={} cg_onscreen={}/{} rebuilt=true ok=true",
+                    verify.on_active_space,
+                    verify.cg_onscreen,
+                    verify.cg_checked
+                ),
+            );
+        }
     }
 }
 
@@ -355,14 +528,32 @@ fn apply_curtain_on_main(
     tap: &Arc<MacosTapController>,
     on_local_exit: &Arc<dyn Fn() + Send + Sync>,
     remote_input: Option<Arc<RemoteInputTracker>>,
+    diag_log: Option<Arc<DiagnosticLogger>>,
 ) -> bool {
     if !enabled {
         teardown_on_main();
         return false;
     }
+    let started = Instant::now();
     teardown_on_main();
-    let (windows, pairs) = build_windows_on_main(mtm);
-    if windows.is_empty() {
+    let (windows, pairs, screen_ids) = build_windows_on_main(mtm);
+    let verify = verify_windows_effective_on_main(&windows, &pairs);
+    let elapsed_ms = started.elapsed().as_millis();
+    if !verify.effective {
+        let screen_count = screen_ids.len();
+        let win_count = windows.len();
+        let mut failed_windows = windows;
+        close_windows_on_main(&mut failed_windows);
+        if let Some(ref log) = diag_log {
+            log.log_event(
+                "privacy_curtain_apply",
+                &format!(
+                    "ok=false screens={screen_count} windows={win_count} on_active_space={} cg_onscreen={}/{} elapsed_ms={elapsed_ms}",
+                    verify.on_active_space, verify.cg_onscreen, verify.cg_checked
+                ),
+            );
+            log.log_event("privacy_curtain_exit", "reason=apply_failed");
+        }
         return false;
     }
     let on_local_activity: Arc<dyn Fn() + Send + Sync> = Arc::new(notify_local_activity);
@@ -372,6 +563,28 @@ fn apply_curtain_on_main(
         on_local_exit.clone(),
         on_local_activity,
     ));
+    let workspace_observers = install_workspace_observers(
+        Arc::new(|| {
+            // SAFETY: [Category 8 — FFI] Dispatching parameterless Space-change check onto `_dispatch_main_q`.
+            unsafe {
+                dispatch_async_f(
+                    addr_of!(_dispatch_main_q),
+                    null_mut(),
+                    workspace_space_change_trampoline,
+                );
+            }
+        }),
+        Arc::new(|| {
+            // SAFETY: [Category 8 — FFI] Dispatching parameterless wake check onto `_dispatch_main_q`.
+            unsafe {
+                dispatch_async_f(
+                    addr_of!(_dispatch_main_q),
+                    null_mut(),
+                    workspace_screens_wake_trampoline,
+                );
+            }
+        }),
+    );
     // SAFETY: [Category 8 — FFI] Registering display reconfiguration callback with static fn pointer.
     let reconfig_ok =
         unsafe { CGDisplayRegisterReconfigurationCallback(display_reconfig_cb, null_mut()) == 0 };
@@ -429,14 +642,29 @@ fn apply_curtain_on_main(
             }
         });
 
+    let screen_count = screen_ids.len();
+    let win_count = windows.len();
+    if let Some(ref log) = diag_log {
+        log.log_event(
+            "privacy_curtain_apply",
+            &format!(
+                "ok=true screens={screen_count} windows={win_count} on_active_space={} cg_onscreen={}/{} elapsed_ms={elapsed_ms}",
+                verify.on_active_space, verify.cg_onscreen, verify.cg_checked
+            ),
+        );
+    }
+
     MAIN_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.active = true;
         st.windows = windows;
+        st.screen_ids = screen_ids;
         st.local_monitor = local_monitor;
+        st.workspace_observers = workspace_observers;
         st.reconfig_registered = reconfig_ok;
         st.tap = Some(tap.clone());
         st.on_local_exit = Some(on_local_exit.clone());
+        st.diag_log = diag_log;
         st.hud_visible = false;
         st.hud_deadline = None;
         st.drift_step = 0;
@@ -454,6 +682,7 @@ struct MainDispatchTask {
     tap: Arc<MacosTapController>,
     on_local_exit: Arc<dyn Fn() + Send + Sync>,
     remote_input: Option<Arc<RemoteInputTracker>>,
+    diag_log: Option<Arc<DiagnosticLogger>>,
     ack: Option<mpsc::Sender<bool>>,
 }
 
@@ -482,6 +711,7 @@ extern "C" fn main_dispatch_trampoline(ctx: *mut c_void) {
             &task.tap,
             &task.on_local_exit,
             task.remote_input.clone(),
+            task.diag_log.clone(),
         )
     }))
     .unwrap_or(false);
@@ -494,6 +724,7 @@ pub(super) struct MacosCurtainDriver {
     tap: Arc<MacosTapController>,
     on_local_exit: Arc<dyn Fn() + Send + Sync>,
     remote_input: Mutex<Option<Arc<RemoteInputTracker>>>,
+    diag_log: Mutex<Option<Arc<DiagnosticLogger>>>,
     desired_target: Arc<DesiredCurtainTarget>,
 }
 
@@ -506,6 +737,7 @@ impl MacosCurtainDriver {
             tap: Arc::new(MacosTapController::new()),
             on_local_exit,
             remote_input: Mutex::new(None),
+            diag_log: Mutex::new(None),
             desired_target,
         }
     }
@@ -515,6 +747,10 @@ impl MacosCurtainDriver {
             .remote_input
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(tracker);
+    }
+
+    pub(super) fn set_diag_log(&self, diag_log: Arc<DiagnosticLogger>) {
+        *self.diag_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(diag_log);
     }
 
     pub(super) fn dispatch_compensating_disable_with_epoch(&self, epoch: u64) {
@@ -535,6 +771,7 @@ impl MacosCurtainDriver {
             tap: self.tap.clone(),
             on_local_exit: self.on_local_exit.clone(),
             remote_input: None,
+            diag_log: None,
             ack: None,
         });
         let ctx = Box::into_raw(task).cast::<c_void>();
@@ -557,6 +794,11 @@ impl MacosCurtainDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let diag_log = self
+            .diag_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(mtm) = MainThreadMarker::new() {
             if enabled && !self.desired_target.should_apply_enable(epoch) {
                 if !self.desired_target.is_desired() {
@@ -571,6 +813,7 @@ impl MacosCurtainDriver {
                 &self.tap,
                 &self.on_local_exit,
                 remote_input,
+                diag_log,
             );
         }
         let (ack_tx, ack_rx) = mpsc::channel();
@@ -581,6 +824,7 @@ impl MacosCurtainDriver {
             tap: self.tap.clone(),
             on_local_exit: self.on_local_exit.clone(),
             remote_input,
+            diag_log,
             ack: Some(ack_tx),
         });
         let ctx = Box::into_raw(task).cast::<c_void>();
@@ -607,5 +851,64 @@ impl MacosCurtainDriver {
             self.tap.stop();
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::privacy_curtain::macos_window::{
+        curtain_panel_collection_behavior, curtain_panel_style_mask, IwrPrivacyCurtainWindow,
+        PRIVACY_CURTAIN_WINDOW_LEVEL,
+    };
+    use objc2::{msg_send, sel, ClassType};
+    use objc2_app_kit::{
+        NSPanel, NSScreenSaverWindowLevel, NSWindowCollectionBehavior, NSWindowStyleMask,
+    };
+
+    #[test]
+    fn macos_curtain_window_inherits_nspanel_with_nonactivating_fullscreen_policy_and_elevated_level() {
+        let cls = IwrPrivacyCurtainWindow::class();
+        // SAFETY: `isSubclassOfClass:` is a standard Objective-C class hierarchy check.
+        let is_panel_subclass: bool = unsafe { msg_send![cls, isSubclassOfClass: NSPanel::class()] };
+        assert!(
+            is_panel_subclass,
+            "IwrPrivacyCurtainWindow must inherit NSPanel to join native Fullscreen Spaces"
+        );
+        assert!(cls.instance_method(sel!(canBecomeKeyWindow)).is_some());
+        assert!(cls.instance_method(sel!(canBecomeMainWindow)).is_some());
+        assert!(cls.instance_method(sel!(constrainFrameRect:toScreen:)).is_some());
+
+        let mask = curtain_panel_style_mask();
+        assert!(mask.contains(NSWindowStyleMask::NonactivatingPanel));
+        assert!(!mask.contains(NSWindowStyleMask::Titled));
+
+        let behavior = curtain_panel_collection_behavior();
+        assert!(behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
+        assert!(behavior.contains(NSWindowCollectionBehavior::Stationary));
+        assert!(behavior.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
+        assert!(behavior.contains(NSWindowCollectionBehavior::IgnoresCycle));
+        assert!(behavior.contains(NSWindowCollectionBehavior::FullScreenDisallowsTiling));
+
+        assert!(
+            PRIVACY_CURTAIN_WINDOW_LEVEL > NSScreenSaverWindowLevel,
+            "curtain level ({PRIVACY_CURTAIN_WINDOW_LEVEL}) must exceed NSScreenSaverWindowLevel ({NSScreenSaverWindowLevel})"
+        );
+    }
+
+    #[test]
+    fn curtain_activation_verification_rejects_offscreen_or_wrong_space_panels() {
+        assert!(!is_curtain_activation_effective(0, 0, 0, 0));
+        // Window created, but trapped on background Desktop Space (0 on active Space).
+        assert!(!is_curtain_activation_effective(1, 0, 1, 0));
+        assert!(!is_curtain_activation_effective(1, 0, 0, 0));
+        // AppKit reports active Space, but WindowServer reports 0 windows on-screen.
+        assert!(!is_curtain_activation_effective(1, 1, 1, 0));
+        // Valid on-active-space panel verified on-screen by WindowServer.
+        assert!(is_curtain_activation_effective(1, 1, 1, 1));
+        // Valid when WindowServer CG query is unavailable (0 checked) but AppKit reports on active space.
+        assert!(is_curtain_activation_effective(1, 1, 0, 0));
+        // Multi-monitor where at least one physical panel is active and on-screen.
+        assert!(is_curtain_activation_effective(2, 1, 2, 1));
     }
 }
