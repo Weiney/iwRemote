@@ -5,6 +5,21 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.7] - 2026-12-24
+
+### Fixed
+
+- **macOS Privacy Curtain Fullscreen Space Coverage, Verification & Self-Healing** (#13):
+  - Upgraded `IwrPrivacyCurtainWindow` from plain `NSWindow` to a non-activating `NSPanel` (`Borderless | NonactivatingPanel`) with `setFloatingPanel(true)`, `setHidesOnDeactivate(false)`, `setCanHide(false)`, `setWorksWhenModal(true)`, `setBecomesKeyOnlyIfNeeded(true)`, `FullScreenDisallowsTiling`, and elevated window level (`kCGAssistiveTechHighWindowLevel`, `1500`) above `NSScreenSaverWindowLevel` / `coreautha` (`1000`) while remaining below Lock Screen shielding and the hardware cursor, so the physical display is reliably blanked even over native macOS Fullscreen Spaces and cannot be bypassed via `Cmd+H` or `Hide Others`.
+  - Added post-activation visibility/active-Space (`isVisible() && isOnActiveSpace()`) and WindowServer on-screen (`CGWindowListCopyWindowInfo`) verification with automatic rollback, `NSWorkspaceActiveSpaceDidChangeNotification` / `NSWorkspaceScreensDidWakeNotification` self-healing re-ordering, and a `DirectControlMsg::Notice` warning toast (`privacy_curtain_failed`) when activation fails so clients never display a false-active state.
+  - Scoped macOS ScreenCaptureKit privacy curtain window exclusion per target `cg_id` (`current_curtain_snapshot_for_display`) and added bounded retry backoff for unmatched `SCShareableContent` window lookups so virtual-display streaming is unaffected and zero-copy H.264 never stalls in `sck_filter_updating`.
+  - Fixed `MACOS_VIRTUAL_EDID_VENDOR_ID` (`0x1e6d` / LG Electronics `GSM`) display classification so real LG external physical monitors are no longer misclassified as virtual displays and skipped by the privacy curtain.
+
+### Improved
+
+- **Privacy-Safe Host Curtain Diagnostics** (#13):
+  - Added compact, non-identifying privacy curtain lifecycle events (`privacy_curtain_req`, `privacy_curtain_apply`, `privacy_curtain_reconcile`, `privacy_curtain_exit`) to the bounded rolling `host-diagnostics.log`.
+
 ## [3.1.6] - 2026-12-22
 
 ### Fixed
@@ -123,6 +138,7 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.7]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.7
 [3.1.6]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.6
 [3.1.5]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.5
 [3.1.4]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.4
