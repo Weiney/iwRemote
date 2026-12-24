@@ -119,6 +119,7 @@ const LOCAL_AUTH_ERRORS = new Set<LocalAuthErrorCode>(["canceled", "failed", "no
 const PLATFORMS = new Set<Platform>(["windows", "macos", "linux", "ios", "android", "web"]);
 const VD_DRIVERS = new Set<VirtualDisplayDriver>([
   "vdd",
+  "mtt-vdd",
   "cgvirtual",
   "xrandr",
   "companion",

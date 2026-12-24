@@ -103,6 +103,7 @@ const VIRTUAL_DISPLAY_PRESETS: readonly VirtualDisplayPreset[] = [
 const VD_CLARITIES: readonly VirtualDisplayClarity[] = ["readable", "sharpest"];
 const VD_DRIVERS: readonly VirtualDisplayDriver[] = [
   "vdd",
+  "mtt-vdd",
   "cgvirtual",
   "xrandr",
   "companion",

@@ -240,7 +240,7 @@ describe("settings (Serverless Direct P2P)", () => {
   });
 
   it("translates all virtual display driver keys including snug in zh-CN and en, and shows macOS-specific driver hint on macOS", async () => {
-    const drivers = ["vdd", "cgvirtual", "xrandr", "companion", "snug", "simulated", "none"] as const;
+    const drivers = ["vdd", "mtt-vdd", "cgvirtual", "xrandr", "companion", "snug", "simulated", "none"] as const;
     for (const driver of drivers) {
       const key = `app.host.vdd.driver.${driver}`;
       const zh = translate("zh-CN", key);

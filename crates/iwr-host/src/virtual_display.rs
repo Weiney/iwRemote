@@ -1,6 +1,8 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
 
 #[path = "win_taskbar_guard.rs"]
 pub mod win_taskbar_guard;
@@ -18,6 +20,154 @@ pub const VDD_IOCTL_UPDATE: u32 = 0x0022_a00c;
 pub const VDD_IOCTL_VERSION: u32 = 0x0022_e010;
 
 pub const MAX_VIRTUAL_DISPLAYS: usize = 4;
+
+/// Structured failure reasons for virtual display creation/resize so callers can surface
+/// accurate diagnostics and user notices instead of misreporting every failure as "driver not installed".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualDisplayError {
+    DriverNotInstalled,
+    ScreenLocked,
+    DriverHandleStale { win32_error: Option<u32> },
+    ActivationTimeout { driver: VirtualDisplayDriver },
+    PipePermissionOrBusy { win32_error: Option<u32> },
+    MaxDisplaysReached,
+    ResizeFailed { win32_error: Option<u32> },
+    BackendUnavailable { detail: String },
+}
+
+impl VirtualDisplayError {
+    pub fn stage(&self) -> &'static str {
+        match self {
+            Self::DriverNotInstalled => "driver_not_installed",
+            Self::ScreenLocked => "screen_locked",
+            Self::DriverHandleStale { .. } => "driver_handle_stale",
+            Self::ActivationTimeout { .. } => "activation_timeout",
+            Self::PipePermissionOrBusy { .. } => "pipe_permission_or_busy",
+            Self::MaxDisplaysReached => "max_displays_reached",
+            Self::ResizeFailed { .. } => "resize_failed",
+            Self::BackendUnavailable { .. } => "backend_unavailable",
+        }
+    }
+
+    pub fn win32_error(&self) -> Option<u32> {
+        match self {
+            Self::DriverHandleStale { win32_error }
+            | Self::PipePermissionOrBusy { win32_error }
+            | Self::ResizeFailed { win32_error } => *win32_error,
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for VirtualDisplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DriverNotInstalled => write!(f, "virtual display driver not installed"),
+            Self::ScreenLocked => write!(f, "host screen is locked"),
+            Self::DriverHandleStale { win32_error } => {
+                write!(f, "virtual display driver handle stale (err={win32_error:?})")
+            }
+            Self::ActivationTimeout { driver } => {
+                write!(f, "virtual display activation timed out (driver={driver:?})")
+            }
+            Self::PipePermissionOrBusy { win32_error } => {
+                write!(f, "virtual display control pipe error (err={win32_error:?})")
+            }
+            Self::MaxDisplaysReached => write!(f, "maximum virtual displays reached"),
+            Self::ResizeFailed { win32_error } => {
+                write!(f, "virtual display resize failed (err={win32_error:?})")
+            }
+            Self::BackendUnavailable { detail } => {
+                write!(f, "virtual display backend unavailable: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for VirtualDisplayError {}
+
+/// Waits for MttVDD's named pipe (`\\.\pipe\MTTVirtualDisplayPipe`) to come back after
+/// `RELOAD_DRIVER` before issuing `SETDISPLAYCOUNT 1`.
+///
+/// Gives the driver an initial settle window so we do not race against the closing pipe
+/// instance, then polls until the pipe accepts connections or the 3s budget expires.
+pub fn wait_for_mtt_pipe_after_reload_with<F, S>(mut probe_fn: F, mut sleep_fn: S) -> bool
+where
+    F: FnMut() -> bool,
+    S: FnMut(Duration),
+{
+    const INITIAL_SETTLE_MS: u64 = 250;
+    const POLL_STEP_MS: u64 = 100;
+    const MAX_POLL_STEPS: usize = 30;
+
+    sleep_fn(Duration::from_millis(INITIAL_SETTLE_MS));
+    for _ in 0..MAX_POLL_STEPS {
+        if probe_fn() {
+            return true;
+        }
+        sleep_fn(Duration::from_millis(POLL_STEP_MS));
+    }
+    probe_fn()
+}
+
+/// Pure helper that selects companion/virtual displays from a capture display list.
+/// Prefers non-primary virtual displays, but falls back to verified primary virtual displays
+/// (e.g. headless hosts or closed-lid laptops where Windows promotes the virtual adapter to primary).
+pub fn select_companion_displays(displays: &[DisplayInfo]) -> Vec<DisplayInfo> {
+    let is_virtual_candidate = |d: &DisplayInfo| {
+        d.is_virtual == Some(true)
+            || matches_companion_name(&d.name)
+            || matches_companion_name(&d.id)
+    };
+    let non_primary: Vec<DisplayInfo> = displays
+        .iter()
+        .filter(|d| !d.primary && is_virtual_candidate(d))
+        .cloned()
+        .collect();
+    if !non_primary.is_empty() {
+        return non_primary;
+    }
+    displays
+        .iter()
+        .filter(|d| d.primary && is_virtual_candidate(d))
+        .cloned()
+        .collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VddReprobeAction {
+    NoChange,
+    PromoteToVdd,
+    RefreshVddPath,
+    DowngradeToFallback,
+}
+
+/// Pure state transition logic for `reprobe()`, covering both initial discovery
+/// (`CompanionFallback -> Vdd`) and stale device-path recovery (`Vdd -> Vdd` / `CompanionFallback`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn evaluate_vdd_reprobe(
+    current_is_vdd: bool,
+    current_handle_healthy: bool,
+    reprobed_path_present: bool,
+    has_active_entries: bool,
+) -> VddReprobeAction {
+    if !current_is_vdd {
+        if reprobed_path_present {
+            VddReprobeAction::PromoteToVdd
+        } else {
+            VddReprobeAction::NoChange
+        }
+    } else if current_handle_healthy {
+        VddReprobeAction::NoChange
+    } else if reprobed_path_present {
+        VddReprobeAction::RefreshVddPath
+    } else if !has_active_entries {
+        VddReprobeAction::DowngradeToFallback
+    } else {
+        VddReprobeAction::NoChange
+    }
+}
 
 pub fn build_parsec_vdd_ioctl_buffers(data: Option<&[u8]>) -> ([u8; 32], [u8; 4]) {
     let mut in_buf = [0u8; 32];
@@ -840,15 +990,22 @@ struct VdBackendRuntime {
 
 #[cfg(windows)]
 fn spawn_vdd_keepalive_thread(
-    dev_path: Vec<u16>,
+    shared_handle: Arc<win32_vdd::SharedParsecVddHandle>,
     stop_flag: Arc<AtomicBool>,
     active_count: Arc<AtomicUsize>,
+    pending_adds: Arc<AtomicUsize>,
     signal: Arc<(Mutex<()>, Condvar)>,
 ) {
     let _ = std::thread::Builder::new()
         .name("iwr-vdd-keepalive".to_string())
         .spawn(move || {
-            win32_vdd::run_vdd_keepalive_loop(&dev_path, &stop_flag, &active_count, &signal);
+            win32_vdd::run_vdd_keepalive_loop(
+                &shared_handle,
+                &stop_flag,
+                &active_count,
+                &pending_adds,
+                &signal,
+            );
         });
 }
 
@@ -859,7 +1016,11 @@ pub struct VirtualDisplayManager {
     state: Mutex<VdState>,
     stop_keepalive: Arc<AtomicBool>,
     active_vdd_count: Arc<AtomicUsize>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pending_vdd_adds: Arc<AtomicUsize>,
     keepalive_signal: Arc<(Mutex<()>, Condvar)>,
+    #[cfg(windows)]
+    shared_vdd_handle: Arc<win32_vdd::SharedParsecVddHandle>,
     taskbar_guard: WindowsTaskbarGuard,
     companion_marker_path: Option<PathBuf>,
 }
@@ -892,7 +1053,10 @@ impl VirtualDisplayManager {
         let is_fake_capture = fake_capture || env_fake_capture;
         let stop_keepalive = Arc::new(AtomicBool::new(false));
         let active_vdd_count = Arc::new(AtomicUsize::new(0));
+        let pending_vdd_adds = Arc::new(AtomicUsize::new(0));
         let keepalive_signal = Arc::new((Mutex::new(()), Condvar::new()));
+        #[cfg(windows)]
+        let shared_vdd_handle = Arc::new(win32_vdd::SharedParsecVddHandle::new(None));
         let taskbar_guard = WindowsTaskbarGuard::new(
             fake_vdd || env_fake || is_fake_capture,
             snug_state_path,
@@ -915,7 +1079,10 @@ impl VirtualDisplayManager {
                 }),
                 stop_keepalive,
                 active_vdd_count,
+                pending_vdd_adds,
                 keepalive_signal,
+                #[cfg(windows)]
+                shared_vdd_handle,
                 taskbar_guard,
                 companion_marker_path: None,
             };
@@ -934,10 +1101,12 @@ impl VirtualDisplayManager {
                 }
             }
             if let Some(dev_path) = win32_vdd::probe_parsec_vdd_device_path() {
+                shared_vdd_handle.set_device_path(Some(dev_path.clone()));
                 spawn_vdd_keepalive_thread(
-                    dev_path.clone(),
+                    shared_vdd_handle.clone(),
                     stop_keepalive.clone(),
                     active_vdd_count.clone(),
+                    pending_vdd_adds.clone(),
                     keepalive_signal.clone(),
                 );
                 let mgr = Self {
@@ -954,7 +1123,9 @@ impl VirtualDisplayManager {
                     }),
                     stop_keepalive,
                     active_vdd_count,
+                    pending_vdd_adds,
                     keepalive_signal,
+                    shared_vdd_handle,
                     taskbar_guard,
                     companion_marker_path,
                 };
@@ -979,7 +1150,10 @@ impl VirtualDisplayManager {
             }),
             stop_keepalive,
             active_vdd_count,
+            pending_vdd_adds,
             keepalive_signal,
+            #[cfg(windows)]
+            shared_vdd_handle,
             taskbar_guard,
             companion_marker_path,
         }
@@ -989,17 +1163,9 @@ impl VirtualDisplayManager {
         self.backend.read().unwrap_or_else(|e| e.into_inner()).mode
     }
 
-    #[cfg(windows)]
-    fn current_vdd_device_path(&self) -> Option<Vec<u16>> {
-        self.backend
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .vdd_device_path
-            .clone()
-    }
-
     pub fn reprobe(&self) -> bool {
-        if self.current_mode() != VdBackendMode::CompanionFallback
+        let mode = self.current_mode();
+        if mode == VdBackendMode::Simulated
             || self.fake_capture
             || self.stop_keepalive.load(Ordering::Acquire)
         {
@@ -1007,30 +1173,73 @@ impl VirtualDisplayManager {
         }
         #[cfg(windows)]
         {
-            let Some(dev_path) = win32_vdd::probe_parsec_vdd_device_path() else {
+            let current_is_vdd = mode == VdBackendMode::Vdd;
+            let current_healthy = current_is_vdd && self.shared_vdd_handle.check_version().is_ok();
+            if current_is_vdd && current_healthy {
                 return false;
-            };
-            {
-                let mut backend = self.backend.write().unwrap_or_else(|e| e.into_inner());
-                if backend.mode != VdBackendMode::CompanionFallback
-                    || self.stop_keepalive.load(Ordering::Acquire)
-                {
-                    return false;
+            }
+            let reprobed_path = win32_vdd::probe_parsec_vdd_device_path();
+            let has_entries = !self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .is_empty();
+            let action = evaluate_vdd_reprobe(
+                current_is_vdd,
+                current_healthy,
+                reprobed_path.is_some(),
+                has_entries,
+            );
+            match action {
+                VddReprobeAction::NoChange => false,
+                VddReprobeAction::PromoteToVdd => {
+                    let Some(dev_path) = reprobed_path else {
+                        return false;
+                    };
+                    {
+                        let mut backend = self.backend.write().unwrap_or_else(|e| e.into_inner());
+                        if backend.mode != VdBackendMode::CompanionFallback
+                            || self.stop_keepalive.load(Ordering::Acquire)
+                        {
+                            return false;
+                        }
+                        self.shared_vdd_handle
+                            .set_device_path(Some(dev_path.clone()));
+                        backend.mode = VdBackendMode::Vdd;
+                        backend.vdd_device_path = Some(dev_path);
+                        if !backend.keepalive_started {
+                            backend.keepalive_started = true;
+                            spawn_vdd_keepalive_thread(
+                                self.shared_vdd_handle.clone(),
+                                self.stop_keepalive.clone(),
+                                self.active_vdd_count.clone(),
+                                self.pending_vdd_adds.clone(),
+                                self.keepalive_signal.clone(),
+                            );
+                        }
+                    }
+                    self.reconcile_idle();
+                    true
                 }
-                backend.mode = VdBackendMode::Vdd;
-                backend.vdd_device_path = Some(dev_path.clone());
-                if !backend.keepalive_started {
-                    backend.keepalive_started = true;
-                    spawn_vdd_keepalive_thread(
-                        dev_path,
-                        self.stop_keepalive.clone(),
-                        self.active_vdd_count.clone(),
-                        self.keepalive_signal.clone(),
-                    );
+                VddReprobeAction::RefreshVddPath => {
+                    let Some(dev_path) = reprobed_path else {
+                        return false;
+                    };
+                    self.shared_vdd_handle
+                        .set_device_path(Some(dev_path.clone()));
+                    let mut backend = self.backend.write().unwrap_or_else(|e| e.into_inner());
+                    backend.vdd_device_path = Some(dev_path);
+                    true
+                }
+                VddReprobeAction::DowngradeToFallback => {
+                    self.shared_vdd_handle.set_device_path(None);
+                    let mut backend = self.backend.write().unwrap_or_else(|e| e.into_inner());
+                    backend.mode = VdBackendMode::CompanionFallback;
+                    backend.vdd_device_path = None;
+                    true
                 }
             }
-            self.reconcile_idle();
-            true
         }
         #[cfg(not(windows))]
         {
@@ -1072,16 +1281,7 @@ impl VirtualDisplayManager {
     }
 
     fn find_companion_displays(&self) -> Vec<DisplayInfo> {
-        self.capture
-            .list_displays()
-            .into_iter()
-            .filter(|d| {
-                !d.primary
-                    && (d.is_virtual == Some(true)
-                        || matches_companion_name(&d.name)
-                        || matches_companion_name(&d.id))
-            })
-            .collect()
+        select_companion_displays(&self.capture.list_displays())
     }
 
     fn collect_virtual_device_names(&self) -> Vec<String> {
@@ -1197,12 +1397,16 @@ impl VirtualDisplayManager {
                 if companions.is_empty() {
                     #[cfg(windows)]
                     if !self.fake_capture && win32_vdd::has_mtt_vdd_pipe() {
-                        return (true, VirtualDisplayDriver::Vdd, 1, Vec::new());
+                        return (true, VirtualDisplayDriver::MttVdd, 1, Vec::new());
                     }
                     (false, VirtualDisplayDriver::None, 0, Vec::new())
                 } else {
                     self.apply_crop_overlay(&mut companions);
                     let count = companions.len();
+                    #[cfg(windows)]
+                    if !self.fake_capture && win32_vdd::has_mtt_vdd_pipe() {
+                        return (true, VirtualDisplayDriver::MttVdd, count, companions);
+                    }
                     (true, VirtualDisplayDriver::Companion, count, companions)
                 }
             }
@@ -1265,6 +1469,30 @@ impl VirtualDisplayManager {
         height: Option<u32>,
         scale_factor: Option<f64>,
     ) -> Option<DisplayInfo> {
+        self.ensure_for_session_with_clarity_result(
+            session_id,
+            preset,
+            clarity,
+            width,
+            height,
+            scale_factor,
+        )
+        .ok()
+    }
+
+    pub fn ensure_for_session_with_clarity_result(
+        &self,
+        session_id: &str,
+        preset: Option<VirtualDisplayPreset>,
+        clarity: Option<VirtualDisplayClarity>,
+        width: Option<u32>,
+        height: Option<u32>,
+        scale_factor: Option<f64>,
+    ) -> Result<DisplayInfo, VirtualDisplayError> {
+        // Re-verify or discover the VDD device path before attempting allocation so a driver
+        // installed or re-initialized after host startup is picked up immediately.
+        let _ = self.reprobe();
+
         let chosen_preset = preset.unwrap_or(VirtualDisplayPreset::Auto);
         let (w, h, scale) =
             resolve_preset_dimensions_with_clarity(chosen_preset, clarity, width, height, scale_factor);
@@ -1274,16 +1502,19 @@ impl VirtualDisplayManager {
             #[cfg_attr(not(windows), allow(unused_mut))]
             let mut companions = self.find_companion_displays();
             #[cfg(windows)]
-            if companions.is_empty()
-                && !self.fake_capture
-                && win32_vdd::has_mtt_vdd_pipe()
-                && win32_vdd::ensure_mtt_display_attached(desired_w, desired_h)
-            {
+            let mut tried_mtt = false;
+            #[cfg(windows)]
+            if companions.is_empty() && !self.fake_capture && win32_vdd::has_mtt_vdd_pipe() {
+                tried_mtt = true;
+                win32_vdd::ensure_mtt_display_attached(desired_w, desired_h)?;
                 if let Some(ref marker) = self.companion_marker_path {
                     write_companion_marker(marker);
                 }
-                for _ in 0..15 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                for attempt in 0..25 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if attempt == 6 || attempt == 15 {
+                        win32_vdd::ensure_extend_topology();
+                    }
                     let _ = self.capture.refresh_displays();
                     companions = self.find_companion_displays();
                     if !companions.is_empty() {
@@ -1291,7 +1522,18 @@ impl VirtualDisplayManager {
                     }
                 }
             }
-            let picked = pick_best_companion(&companions, w, h)?;
+            let picked = match pick_best_companion(&companions, w, h) {
+                Some(p) => p,
+                None => {
+                    #[cfg(windows)]
+                    if tried_mtt {
+                        return Err(VirtualDisplayError::ActivationTimeout {
+                            driver: VirtualDisplayDriver::MttVdd,
+                        });
+                    }
+                    return Err(VirtualDisplayError::DriverNotInstalled);
+                }
+            };
             #[cfg(windows)]
             let (best, crop) = if !self.fake_capture {
                 let mut b = picked;
@@ -1339,7 +1581,7 @@ impl VirtualDisplayManager {
                 entry
             };
             self.sync_taskbars();
-            return Some(advertised);
+            return Ok(advertised);
         }
 
         let existing_resize = {
@@ -1358,9 +1600,7 @@ impl VirtualDisplayManager {
                 })
         };
         if let Some((mut candidate, slot)) = existing_resize {
-            if !self.apply_resize_to_backend(&mut candidate, slot) {
-                return None;
-            }
+            self.apply_resize_to_backend_result(&mut candidate, slot)?;
             let crop = if self.current_mode() == VdBackendMode::Simulated {
                 None
             } else {
@@ -1386,12 +1626,14 @@ impl VirtualDisplayManager {
                 }
             };
             self.sync_taskbars();
-            return advertised;
+            return advertised.ok_or_else(|| VirtualDisplayError::BackendUnavailable {
+                detail: "session virtual display removed during resize".to_string(),
+            });
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.entries.len() >= MAX_VIRTUAL_DISPLAYS {
-            return None;
+            return Err(VirtualDisplayError::MaxDisplaysReached);
         }
 
         let seq = guard.next_seq;
@@ -1438,7 +1680,7 @@ impl VirtualDisplayManager {
             self.capture.upsert_virtual_display(info);
         }
         self.sync_taskbars();
-        Some(advertised)
+        Ok(advertised)
     }
 
     pub fn resize_for_session(
@@ -1461,8 +1703,28 @@ impl VirtualDisplayManager {
         height: Option<u32>,
         scale_factor: Option<f64>,
     ) -> Option<DisplayInfo> {
+        self.resize_for_session_with_clarity_result(
+            session_id,
+            preset,
+            clarity,
+            width,
+            height,
+            scale_factor,
+        )
+        .ok()
+    }
+
+    pub fn resize_for_session_with_clarity_result(
+        &self,
+        session_id: &str,
+        preset: Option<VirtualDisplayPreset>,
+        clarity: Option<VirtualDisplayClarity>,
+        width: Option<u32>,
+        height: Option<u32>,
+        scale_factor: Option<f64>,
+    ) -> Result<DisplayInfo, VirtualDisplayError> {
         if self.current_mode() == VdBackendMode::CompanionFallback {
-            return self.ensure_for_session_with_clarity(
+            return self.ensure_for_session_with_clarity_result(
                 session_id,
                 preset,
                 clarity,
@@ -1516,9 +1778,7 @@ impl VirtualDisplayManager {
         };
         if let Some((mut candidate, slot, req_w, req_h, req_s)) = existing_resize {
             let (desired_w, desired_h) = desired_virtual_physical_size(req_w, req_h, req_s);
-            if !self.apply_resize_to_backend(&mut candidate, slot) {
-                return None;
-            }
+            self.apply_resize_to_backend_result(&mut candidate, slot)?;
             let crop = if self.current_mode() == VdBackendMode::Simulated {
                 None
             } else {
@@ -1544,9 +1804,11 @@ impl VirtualDisplayManager {
                 }
             };
             self.sync_taskbars();
-            return advertised;
+            return advertised.ok_or_else(|| VirtualDisplayError::BackendUnavailable {
+                detail: "session virtual display removed during resize".to_string(),
+            });
         }
-        self.ensure_for_session_with_clarity(
+        self.ensure_for_session_with_clarity_result(
             session_id,
             preset,
             clarity,
@@ -1653,15 +1915,18 @@ impl VirtualDisplayManager {
                 let (w, h, s) =
                     resolve_preset_dimensions_with_clarity(preset, clarity, width, height, scale);
                 let (desired_w, desired_h) = desired_virtual_physical_size(w, h, s);
-                if win32_vdd::ensure_mtt_display_attached(desired_w, desired_h) {
+                if win32_vdd::ensure_mtt_display_attached(desired_w, desired_h).is_ok() {
                     if let Some(ref marker) = self.companion_marker_path {
                         write_companion_marker(marker);
                     }
                     let _ = self.capture.refresh_displays();
                     let mut companions = self.find_companion_displays();
                     if companions.is_empty() {
-                        for _ in 0..15 {
-                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        for attempt in 0..25 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            if attempt == 6 || attempt == 15 {
+                                win32_vdd::ensure_extend_topology();
+                            }
                             let _ = self.capture.refresh_displays();
                             companions = self.find_companion_displays();
                             if !companions.is_empty() {
@@ -1707,7 +1972,7 @@ impl VirtualDisplayManager {
             position_x: Some(x),
         };
         let (id, vdd_slot, actual_w, actual_h, actual_scale) =
-            self.allocate_display_surface(seq, target)?;
+            self.allocate_display_surface(seq, target).ok()?;
         let info = DisplayInfo {
             id,
             name: format!("Virtual Display {seq}"),
@@ -1782,16 +2047,18 @@ impl VirtualDisplayManager {
         #[cfg(windows)]
         {
             if !win32_vdd::list_active_virtual_device_names().is_empty() {
-                if let Some(dev_path) = self.current_vdd_device_path() {
-                    for slot in 0..(MAX_VIRTUAL_DISPLAYS as u16) {
-                        let _ = win32_vdd::vdd_ioctl(
-                            &dev_path,
-                            VDD_IOCTL_REMOVE,
-                            Some(&slot.to_be_bytes()),
-                        );
+                let mut removed_any = false;
+                for slot in 0..(MAX_VIRTUAL_DISPLAYS as u16) {
+                    if self
+                        .shared_vdd_handle
+                        .ioctl(VDD_IOCTL_REMOVE, Some(&slot.to_be_bytes()))
+                        .is_ok()
+                    {
+                        removed_any = true;
                     }
-                    return true;
                 }
+                self.shared_vdd_handle.close();
+                return removed_any;
             }
             false
         }
@@ -1812,6 +2079,10 @@ impl VirtualDisplayManager {
         for entry in all {
             self.teardown_entry(&entry);
         }
+        #[cfg(windows)]
+        {
+            self.shared_vdd_handle.close();
+        }
         if let Some(ref marker) = self.companion_marker_path {
             remove_companion_marker(marker);
         }
@@ -1822,9 +2093,9 @@ impl VirtualDisplayManager {
         &self,
         seq: u64,
         target: VirtualDisplayTarget,
-    ) -> Option<(String, Option<u16>, u32, u32, f64)> {
+    ) -> Result<(String, Option<u16>, u32, u32, f64), VirtualDisplayError> {
         match self.current_mode() {
-            VdBackendMode::Simulated => Some((
+            VdBackendMode::Simulated => Ok((
                 format!("vdd-{seq}"),
                 None,
                 target.width,
@@ -1834,30 +2105,35 @@ impl VirtualDisplayManager {
             VdBackendMode::Vdd => {
                 #[cfg(windows)]
                 {
-                    if let Some(dev_path) = self.current_vdd_device_path() {
-                        if let Some((dev_name, slot, aw, ah, asc)) =
-                            win32_vdd::add_vdd_display(&dev_path, target)
-                        {
-                            return Some((dev_name, Some(slot), aw, ah, asc));
-                        }
-                    }
-                    None
+                    let (dev_name, slot, aw, ah, asc) = win32_vdd::add_vdd_display(
+                        &self.shared_vdd_handle,
+                        &self.pending_vdd_adds,
+                        &self.keepalive_signal,
+                        target,
+                    )?;
+                    Ok((dev_name, Some(slot), aw, ah, asc))
                 }
                 #[cfg(not(windows))]
                 {
                     let _ = (seq, target);
-                    None
+                    Err(VirtualDisplayError::BackendUnavailable {
+                        detail: "Parsec VDD is only available on Windows".to_string(),
+                    })
                 }
             }
-            VdBackendMode::CompanionFallback => None,
+            VdBackendMode::CompanionFallback => Err(VirtualDisplayError::DriverNotInstalled),
         }
     }
 
-    fn apply_resize_to_backend(&self, info: &mut DisplayInfo, vdd_slot: Option<u16>) -> bool {
+    fn apply_resize_to_backend_result(
+        &self,
+        info: &mut DisplayInfo,
+        vdd_slot: Option<u16>,
+    ) -> Result<(), VirtualDisplayError> {
         match self.current_mode() {
             VdBackendMode::Simulated => {
                 self.capture.upsert_virtual_display(info.clone());
-                true
+                Ok(())
             }
             VdBackendMode::Vdd => {
                 #[cfg(windows)]
@@ -1875,18 +2151,20 @@ impl VirtualDisplayManager {
                             info.width = aw;
                             info.height = ah;
                             info.scale_factor = asc;
-                            true
+                            Ok(())
                         } else {
-                            false
+                            Err(VirtualDisplayError::ResizeFailed { win32_error: None })
                         }
                     } else {
-                        false
+                        Err(VirtualDisplayError::DriverHandleStale { win32_error: None })
                     }
                 }
                 #[cfg(not(windows))]
                 {
                     let _ = (info, vdd_slot);
-                    false
+                    Err(VirtualDisplayError::BackendUnavailable {
+                        detail: "Parsec VDD resize is only available on Windows".to_string(),
+                    })
                 }
             }
             VdBackendMode::CompanionFallback => {
@@ -1904,15 +2182,15 @@ impl VirtualDisplayManager {
                         info.width = aw;
                         info.height = ah;
                         info.scale_factor = asc;
-                        true
+                        Ok(())
                     } else {
-                        false
+                        Err(VirtualDisplayError::ResizeFailed { win32_error: None })
                     }
                 }
                 #[cfg(not(windows))]
                 {
                     let _ = info;
-                    false
+                    Err(VirtualDisplayError::ResizeFailed { win32_error: None })
                 }
             }
         }
@@ -1925,11 +2203,10 @@ impl VirtualDisplayManager {
             }
             VdBackendMode::Vdd => {
                 #[cfg(windows)]
-                if let (Some(slot), Some(dev_path)) =
-                    (entry.vdd_slot, self.current_vdd_device_path())
-                {
-                    let _ =
-                        win32_vdd::vdd_ioctl(&dev_path, VDD_IOCTL_REMOVE, Some(&slot.to_be_bytes()));
+                if let Some(slot) = entry.vdd_slot {
+                    let _ = self
+                        .shared_vdd_handle
+                        .ioctl(VDD_IOCTL_REMOVE, Some(&slot.to_be_bytes()));
                 }
                 #[cfg(not(windows))]
                 let _ = entry;
@@ -1974,17 +2251,16 @@ mod win32_vdd {
         QDC_ONLY_ACTIVE_PATHS, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, BOOL, ERROR_PIPE_BUSY, ERROR_SUCCESS, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, HWND, LPARAM, POINT, RECT,
+        CloseHandle, GetLastError, BOOL, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SUCCESS,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, LPARAM, POINT, RECT,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsExW,
         GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, CDS_NORESET, CDS_UPDATEREGISTRY,
-        DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE,
-        DISP_CHANGE_SUCCESSFUL, DMDO_180, DMDO_270, DMDO_90, DMDO_DEFAULT, DM_DISPLAYFREQUENCY,
-        DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, EDS_ROTATEDMODE,
-        ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
-        MONITOR_DEFAULTTONEAREST,
+        DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISP_CHANGE_SUCCESSFUL, DMDO_180,
+        DMDO_270, DMDO_90, DMDO_DEFAULT, DM_DISPLAYFREQUENCY, DM_DISPLAYORIENTATION, DM_PELSHEIGHT,
+        DM_PELSWIDTH, DM_POSITION, EDS_ROTATEDMODE, ENUM_CURRENT_SETTINGS, HDC, HMONITOR,
+        MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -2009,8 +2285,9 @@ mod win32_vdd {
         build_parsec_vdd_ioctl_buffers, build_snug_mode_table, compute_ccd_dpi_scale_rel,
         desired_virtual_physical_size, encode_mtt_pipe_command, merge_idd_sample_option_txt,
         merge_mtt_vdd_settings_xml, recommend_win32_dpi_percent, select_best_virtual_mode,
-        CandidateDisplayMode, VirtualDisplayTarget, VDD_IOCTL_ADD, VDD_IOCTL_UPDATE,
-        VDD_IOCTL_VERSION,
+        wait_for_mtt_pipe_after_reload_with, CandidateDisplayMode, VirtualDisplayDriver,
+        VirtualDisplayError, VirtualDisplayTarget, VDD_IOCTL_ADD, VDD_IOCTL_REMOVE,
+        VDD_IOCTL_UPDATE, VDD_IOCTL_VERSION,
     };
 
     const PARSEC_VDD_INTERFACE_GUID: GUID = GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa);
@@ -2020,7 +2297,7 @@ mod win32_vdd {
         h.is_null() || (h as isize) == -1
     }
 
-    fn open_vdd_handle(dev_path_utf16: &[u16]) -> Option<HANDLE> {
+    fn open_vdd_handle(dev_path_utf16: &[u16]) -> Result<HANDLE, u32> {
         unsafe {
             let handle = CreateFileW(
                 dev_path_utf16.as_ptr(),
@@ -2032,14 +2309,14 @@ mod win32_vdd {
                 null_mut(),
             );
             if is_invalid_handle(handle) {
-                None
+                Err(GetLastError())
             } else {
-                Some(handle)
+                Ok(handle)
             }
         }
     }
 
-    fn vdd_ioctl_on_handle(handle: HANDLE, code: u32, data: Option<&[u8]>) -> Option<[u8; 4]> {
+    fn vdd_ioctl_on_handle(handle: HANDLE, code: u32, data: Option<&[u8]>) -> Result<[u8; 4], u32> {
         unsafe {
             let (in_buf, mut out_buf) = build_parsec_vdd_ioctl_buffers(data);
             let mut bytes_ret = 0u32;
@@ -2054,67 +2331,134 @@ mod win32_vdd {
                 null_mut(),
             );
             if ok != 0 {
-                Some(out_buf)
+                Ok(out_buf)
             } else {
-                None
+                Err(GetLastError())
             }
         }
     }
 
     pub fn vdd_ioctl(dev_path_utf16: &[u16], code: u32, data: Option<&[u8]>) -> Option<[u8; 4]> {
         // SAFETY: Opens verified Parsec VDD device interface path and issues fixed 32B/4B DeviceIoControl.
-        let handle = open_vdd_handle(dev_path_utf16)?;
-        let res = vdd_ioctl_on_handle(handle, code, data);
+        let handle = open_vdd_handle(dev_path_utf16).ok()?;
+        let res = vdd_ioctl_on_handle(handle, code, data).ok();
         unsafe {
             let _ = CloseHandle(handle);
         }
         res
     }
 
-    pub fn run_vdd_keepalive_loop(
-        dev_path_utf16: &[u16],
-        stop_flag: &AtomicBool,
-        active_vdd_count: &AtomicUsize,
-        signal: &(Mutex<()>, Condvar),
-    ) {
-        let mut open_handle: Option<HANDLE> = None;
+    struct SharedVddHandleInner {
+        dev_path: Option<Vec<u16>>,
+        /// Stored as `isize` so the mutex-guarded handle is `Send + Sync`.
+        raw_handle: Option<isize>,
+    }
 
-        while !stop_flag.load(Ordering::Acquire) {
-            if active_vdd_count.load(Ordering::Acquire) == 0 {
-                if let Some(h) = open_handle.take() {
+    impl Drop for SharedVddHandleInner {
+        fn drop(&mut self) {
+            if let Some(raw) = self.raw_handle.take() {
+                unsafe {
+                    let _ = CloseHandle(raw as HANDLE);
+                }
+            }
+        }
+    }
+
+    /// Single persistent Parsec VDD device handle shared across `ADD`, `UPDATE` (keepalive),
+    /// `REMOVE`, and `VERSION` IOCTLs.
+    ///
+    /// Keeping one persistent file handle open prevents Parsec VDD (IddCx) from tearing down a
+    /// newly added virtual output when a short-lived `ADD` handle is closed before the keepalive
+    /// loop sends its first `VDD_IOCTL_UPDATE`.
+    pub(super) struct SharedParsecVddHandle {
+        inner: Mutex<SharedVddHandleInner>,
+    }
+
+    impl SharedParsecVddHandle {
+        pub(super) fn new(dev_path: Option<Vec<u16>>) -> Self {
+            Self {
+                inner: Mutex::new(SharedVddHandleInner {
+                    dev_path,
+                    raw_handle: None,
+                }),
+            }
+        }
+
+        pub(super) fn set_device_path(&self, dev_path: Option<Vec<u16>>) {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.dev_path != dev_path {
+                if let Some(raw) = guard.raw_handle.take() {
                     unsafe {
-                        let _ = CloseHandle(h);
+                        let _ = CloseHandle(raw as HANDLE);
                     }
                 }
+                guard.dev_path = dev_path;
+            }
+        }
+
+        pub(super) fn close(&self) {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = guard.raw_handle.take() {
+                unsafe {
+                    let _ = CloseHandle(raw as HANDLE);
+                }
+            }
+        }
+
+        pub(super) fn ioctl(&self, code: u32, data: Option<&[u8]>) -> Result<[u8; 4], u32> {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.raw_handle.is_none() {
+                let path = guard.dev_path.as_deref().ok_or(ERROR_FILE_NOT_FOUND)?;
+                let h = open_vdd_handle(path)?;
+                guard.raw_handle = Some(h as isize);
+            }
+            let handle = guard.raw_handle.unwrap() as HANDLE;
+            match vdd_ioctl_on_handle(handle, code, data) {
+                Ok(out) => Ok(out),
+                Err(err) => {
+                    if let Some(raw) = guard.raw_handle.take() {
+                        unsafe {
+                            let _ = CloseHandle(raw as HANDLE);
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        pub(super) fn check_version(&self) -> Result<[u8; 4], u32> {
+            self.ioctl(VDD_IOCTL_VERSION, None)
+        }
+    }
+
+    pub fn run_vdd_keepalive_loop(
+        shared_handle: &SharedParsecVddHandle,
+        stop_flag: &AtomicBool,
+        active_vdd_count: &AtomicUsize,
+        pending_vdd_adds: &AtomicUsize,
+        signal: &(Mutex<()>, Condvar),
+    ) {
+        let needs_keepalive = || {
+            active_vdd_count.load(Ordering::Acquire) + pending_vdd_adds.load(Ordering::Acquire) > 0
+        };
+
+        while !stop_flag.load(Ordering::Acquire) {
+            if !needs_keepalive() {
+                shared_handle.close();
                 let guard = signal.0.lock().unwrap_or_else(|e| e.into_inner());
                 drop(signal.1.wait_while(guard, |_| {
-                    !stop_flag.load(Ordering::Acquire)
-                        && active_vdd_count.load(Ordering::Acquire) == 0
+                    !stop_flag.load(Ordering::Acquire) && !needs_keepalive()
                 }));
                 continue;
             }
 
-            if open_handle.is_none() {
-                open_handle = open_vdd_handle(dev_path_utf16);
-            }
-            if let Some(h) = open_handle {
-                if vdd_ioctl_on_handle(h, VDD_IOCTL_UPDATE, None).is_none() {
-                    open_handle = None;
-                    unsafe {
-                        let _ = CloseHandle(h);
-                    }
-                }
-            }
+            let _ = shared_handle.ioctl(VDD_IOCTL_UPDATE, None);
 
             let guard = signal.0.lock().unwrap_or_else(|e| e.into_inner());
             drop(signal.1.wait_timeout(guard, Duration::from_millis(100)));
         }
 
-        if let Some(h) = open_handle.take() {
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-        }
+        shared_handle.close();
     }
 
     pub fn probe_parsec_vdd_device_path() -> Option<Vec<u16>> {
@@ -2218,7 +2562,9 @@ mod win32_vdd {
     }
 
     fn is_verified_virtual_adapter(dd: &DISPLAY_DEVICEW) -> bool {
-        (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) == 0 && has_virtual_adapter_name(dd)
+        // Allow verified primary virtual adapters (e.g. headless host or closed-lid laptop) while
+        // still strictly requiring virtual adapter/monitor identification so physical displays are never touched.
+        has_virtual_adapter_name(dd)
     }
 
     pub(super) fn list_all_verified_virtual_device_names() -> Vec<String> {
@@ -2435,39 +2781,68 @@ mod win32_vdd {
         w
     }
 
+    pub(super) fn ensure_extend_topology() {
+        // SAFETY: `SetDisplayConfig` with NULL arrays and `SDC_TOPOLOGY_EXTEND | SDC_APPLY` is valid.
+        unsafe {
+            let _ = SetDisplayConfig(0, null(), 0, null(), SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+        }
+    }
+
     pub(super) fn has_mtt_vdd_pipe() -> bool {
         let pipe = wide_str(MTT_VDD_PIPE_PATH);
         unsafe { WaitNamedPipeW(pipe.as_ptr(), 50) != 0 || GetLastError() == ERROR_PIPE_BUSY }
     }
 
-    pub(super) fn send_mtt_pipe_command(cmd: &str) -> bool {
+    pub(super) fn send_mtt_pipe_command_checked(cmd: &str) -> Result<(), u32> {
         let pipe = wide_str(MTT_VDD_PIPE_PATH);
-        unsafe {
-            let _ = WaitNamedPipeW(pipe.as_ptr(), 350);
-            let handle = CreateFileW(
-                pipe.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            );
-            if is_invalid_handle(handle) {
-                return false;
+        let payload = encode_mtt_pipe_command(cmd);
+        let mut last_err = 0u32;
+        for attempt in 0..3 {
+            unsafe {
+                let _ = WaitNamedPipeW(pipe.as_ptr(), 1_000);
+                let handle = CreateFileW(
+                    pipe.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    null_mut(),
+                );
+                if is_invalid_handle(handle) {
+                    last_err = GetLastError();
+                    if (last_err == ERROR_PIPE_BUSY || last_err == ERROR_FILE_NOT_FOUND)
+                        && attempt < 2
+                    {
+                        std::thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                let mut written = 0u32;
+                let ok = WriteFile(
+                    handle,
+                    payload.as_ptr(),
+                    payload.len() as u32,
+                    &mut written,
+                    null_mut(),
+                );
+                let write_err = if ok == 0 { GetLastError() } else { 0 };
+                let _ = CloseHandle(handle);
+                if ok != 0 && (written as usize) == payload.len() {
+                    return Ok(());
+                }
+                last_err = if write_err != 0 { write_err } else { 1 };
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
-            let payload = encode_mtt_pipe_command(cmd);
-            let mut written = 0u32;
-            let ok = WriteFile(
-                handle,
-                payload.as_ptr(),
-                payload.len() as u32,
-                &mut written,
-                null_mut(),
-            );
-            let _ = CloseHandle(handle);
-            ok != 0 && (written as usize) == payload.len()
         }
+        Err(last_err)
+    }
+
+    pub(super) fn send_mtt_pipe_command(cmd: &str) -> bool {
+        send_mtt_pipe_command_checked(cmd).is_ok()
     }
 
     fn read_hklm_string(subkey: &str, value_name: &str) -> Option<String> {
@@ -2567,9 +2942,19 @@ mod win32_vdd {
         updated_mtt
     }
 
-    pub(super) fn ensure_mtt_display_attached(desired_w: u32, desired_h: u32) -> bool {
-        let _ = inject_mtt_and_idd_modes(desired_w, desired_h);
-        send_mtt_pipe_command("SETDISPLAYCOUNT 1")
+    pub(super) fn ensure_mtt_display_attached(
+        desired_w: u32,
+        desired_h: u32,
+    ) -> Result<(), VirtualDisplayError> {
+        let reloaded = inject_mtt_and_idd_modes(desired_w, desired_h);
+        if reloaded {
+            let _ = wait_for_mtt_pipe_after_reload_with(has_mtt_vdd_pipe, std::thread::sleep);
+        }
+        send_mtt_pipe_command_checked("SETDISPLAYCOUNT 1").map_err(|err| {
+            VirtualDisplayError::PipePermissionOrBusy {
+                win32_error: Some(err),
+            }
+        })
     }
 
     fn seed_parsec_vdd_registry_modes(modes: &[(u32, u32, u32)]) {
@@ -2857,41 +3242,88 @@ mod win32_vdd {
         }
     }
 
+    struct PendingAddGuard<'a> {
+        counter: &'a AtomicUsize,
+        signal: &'a (Mutex<()>, Condvar),
+    }
+
+    impl<'a> PendingAddGuard<'a> {
+        fn enter(counter: &'a AtomicUsize, signal: &'a (Mutex<()>, Condvar)) -> Self {
+            counter.fetch_add(1, Ordering::AcqRel);
+            let _g = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+            signal.1.notify_all();
+            Self { counter, signal }
+        }
+    }
+
+    impl Drop for PendingAddGuard<'_> {
+        fn drop(&mut self) {
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+            let _g = self.signal.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.signal.1.notify_all();
+        }
+    }
+
     pub fn add_vdd_display(
-        dev_path: &[u16],
+        shared_handle: &SharedParsecVddHandle,
+        pending_vdd_adds: &AtomicUsize,
+        keepalive_signal: &(Mutex<()>, Condvar),
         target: VirtualDisplayTarget,
-    ) -> Option<(String, u16, u32, u32, f64)> {
+    ) -> Result<(String, u16, u32, u32, f64), VirtualDisplayError> {
         let (desired_w, desired_h) =
             desired_virtual_physical_size(target.width, target.height, target.scale_factor);
         seed_parsec_vdd_registry_modes(&build_snug_mode_table(desired_w, desired_h));
         let before: HashSet<String> = list_active_virtual_device_names().into_iter().collect();
-        let out = vdd_ioctl(dev_path, VDD_IOCTL_ADD, None)?;
+
+        // Keep the keepalive loop engaged across ADD, display enumeration, and initial resize.
+        let _pending_guard = PendingAddGuard::enter(pending_vdd_adds, keepalive_signal);
+
+        let out = match shared_handle.ioctl(VDD_IOCTL_ADD, None) {
+            Ok(bytes) => bytes,
+            Err(first_err) => {
+                // Re-probe the device interface path once in case the driver was reloaded or
+                // the previous device handle went stale.
+                if let Some(fresh_path) = probe_parsec_vdd_device_path() {
+                    shared_handle.set_device_path(Some(fresh_path));
+                    shared_handle.ioctl(VDD_IOCTL_ADD, None).map_err(|err| {
+                        VirtualDisplayError::DriverHandleStale {
+                            win32_error: Some(err),
+                        }
+                    })?
+                } else {
+                    return Err(VirtualDisplayError::DriverHandleStale {
+                        win32_error: Some(first_err),
+                    });
+                }
+            }
+        };
         let slot_i32 = i32::from_le_bytes(out);
-        let slot = u16::try_from(slot_i32).ok()?;
+        let slot = u16::try_from(slot_i32).map_err(|_| VirtualDisplayError::DriverHandleStale {
+            win32_error: None,
+        })?;
+
+        // Immediately send an initial keepalive update on the SAME persistent handle so the
+        // driver keeps the newly added output alive while Windows enumerates it.
+        let _ = shared_handle.ioctl(VDD_IOCTL_UPDATE, None);
 
         for attempt in 0..45 {
             std::thread::sleep(Duration::from_millis(60));
-            if attempt == 13 {
+            if attempt == 13 || attempt == 28 {
                 // Wake "PC screen only" topology into Extend if Windows hasn't activated the new output yet.
-                // SAFETY: `SetDisplayConfig` with NULL arrays and `SDC_TOPOLOGY_EXTEND | SDC_APPLY` is valid.
-                unsafe {
-                    let _ = SetDisplayConfig(0, null(), 0, null(), SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-                }
+                ensure_extend_topology();
             }
             for name in list_active_virtual_device_names() {
                 if !before.contains(&name) {
                     let (aw, ah, asc) = resize_verified_virtual_display(&name, target)
                         .unwrap_or((target.width, target.height, target.scale_factor));
-                    return Some((name, slot, aw, ah, asc));
+                    return Ok((name, slot, aw, ah, asc));
                 }
             }
         }
-        let _ = super::win32_vdd::vdd_ioctl(
-            dev_path,
-            super::VDD_IOCTL_REMOVE,
-            Some(&slot.to_be_bytes()),
-        );
-        None
+        let _ = shared_handle.ioctl(VDD_IOCTL_REMOVE, Some(&slot.to_be_bytes()));
+        Err(VirtualDisplayError::ActivationTimeout {
+            driver: VirtualDisplayDriver::Vdd,
+        })
     }
 }
 
@@ -3118,7 +3550,10 @@ mod tests {
             }),
             stop_keepalive: Arc::new(AtomicBool::new(false)),
             active_vdd_count: Arc::new(AtomicUsize::new(1)),
+            pending_vdd_adds: Arc::new(AtomicUsize::new(0)),
             keepalive_signal: Arc::new((Mutex::new(()), Condvar::new())),
+            #[cfg(windows)]
+            shared_vdd_handle: Arc::new(win32_vdd::SharedParsecVddHandle::new(None)),
             taskbar_guard: WindowsTaskbarGuard::new(true, None),
             companion_marker_path: None,
         };
@@ -3468,5 +3903,155 @@ mod tests {
         let diag_with_companion = fallback.probe_setup_diagnostics();
         assert_eq!(diag_with_companion.companion_displays.len(), 1);
         assert_eq!(diag_with_companion.companion_displays[0].id, "snug-1");
+    }
+
+    #[test]
+    fn wait_for_mtt_pipe_after_reload_waits_for_recovery_and_times_out_cleanly() {
+        use std::cell::Cell;
+
+        let sleeps = Cell::new(0u64);
+        let probes = Cell::new(0u32);
+        let recovered = wait_for_mtt_pipe_after_reload_with(
+            || {
+                let n = probes.get();
+                probes.set(n + 1);
+                n >= 5
+            },
+            |d| sleeps.set(sleeps.get() + d.as_millis() as u64),
+        );
+        assert!(recovered);
+        // 250ms initial settle + 5 * 100ms polls = 750ms
+        assert_eq!(sleeps.get(), 750);
+
+        let sleeps_timeout = Cell::new(0u64);
+        let timed_out = wait_for_mtt_pipe_after_reload_with(
+            || false,
+            |d| sleeps_timeout.set(sleeps_timeout.get() + d.as_millis() as u64),
+        );
+        assert!(!timed_out);
+        assert!(sleeps_timeout.get() >= 3_000);
+    }
+
+    #[test]
+    fn evaluate_vdd_reprobe_covers_discovery_stale_recovery_and_downgrade() {
+        assert_eq!(
+            evaluate_vdd_reprobe(false, false, true, false),
+            VddReprobeAction::PromoteToVdd
+        );
+        assert_eq!(
+            evaluate_vdd_reprobe(false, false, false, false),
+            VddReprobeAction::NoChange
+        );
+        assert_eq!(
+            evaluate_vdd_reprobe(true, true, true, false),
+            VddReprobeAction::NoChange
+        );
+        assert_eq!(
+            evaluate_vdd_reprobe(true, false, true, true),
+            VddReprobeAction::RefreshVddPath
+        );
+        assert_eq!(
+            evaluate_vdd_reprobe(true, false, false, false),
+            VddReprobeAction::DowngradeToFallback
+        );
+        assert_eq!(
+            evaluate_vdd_reprobe(true, false, false, true),
+            VddReprobeAction::NoChange
+        );
+    }
+
+    #[test]
+    fn select_companion_displays_falls_back_to_primary_virtual_display_without_matching_physical() {
+        let physical_primary = DisplayInfo {
+            id: r"\\.\DISPLAY1".to_string(),
+            name: "Generic PnP Monitor".to_string(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.5,
+            primary: true,
+            is_virtual: Some(false),
+            preset: None,
+        };
+        let virtual_primary = DisplayInfo {
+            id: r"\\.\DISPLAY2".to_string(),
+            name: "Parsec Virtual Display Adapter".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            primary: true,
+            is_virtual: Some(true),
+            preset: None,
+        };
+        let virtual_secondary = DisplayInfo {
+            id: r"\\.\DISPLAY3".to_string(),
+            name: "Virtual Display Driver".to_string(),
+            x: 1920,
+            y: 0,
+            width: 1080,
+            height: 1920,
+            scale_factor: 2.0,
+            primary: false,
+            is_virtual: Some(true),
+            preset: None,
+        };
+
+        // Physical primary is never matched.
+        assert!(select_companion_displays(std::slice::from_ref(&physical_primary)).is_empty());
+
+        // Headless host where virtual display became primary is still matched.
+        let primary_only = select_companion_displays(std::slice::from_ref(&virtual_primary));
+        assert_eq!(primary_only.len(), 1);
+        assert_eq!(primary_only[0].id, r"\\.\DISPLAY2");
+
+        // When both primary and non-primary virtual displays exist, prefer non-primary.
+        let both = select_companion_displays(&[virtual_primary, virtual_secondary]);
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].id, r"\\.\DISPLAY3");
+    }
+
+    #[test]
+    fn ensure_result_reports_driver_not_installed_and_max_displays_reached() {
+        let cap = Arc::new(SyntheticCaptureBackend::new());
+        let fallback = VirtualDisplayManager::new_with_capture_mode(cap.clone(), false, true);
+        assert_eq!(
+            fallback.ensure_for_session_with_clarity_result(
+                "s-no-driver",
+                Some(VirtualDisplayPreset::Phone),
+                None,
+                None,
+                None,
+                None,
+            ),
+            Err(VirtualDisplayError::DriverNotInstalled)
+        );
+
+        let sim = VirtualDisplayManager::new(cap, true);
+        for i in 0..MAX_VIRTUAL_DISPLAYS {
+            assert!(sim
+                .ensure_for_session_with_clarity_result(
+                    &format!("s-{i}"),
+                    Some(VirtualDisplayPreset::Desktop),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_ok());
+        }
+        assert_eq!(
+            sim.ensure_for_session_with_clarity_result(
+                "s-over",
+                Some(VirtualDisplayPreset::Desktop),
+                None,
+                None,
+                None,
+                None,
+            ),
+            Err(VirtualDisplayError::MaxDisplaysReached)
+        );
     }
 }

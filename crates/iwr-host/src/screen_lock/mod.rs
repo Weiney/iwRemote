@@ -23,13 +23,18 @@ use rate_limit::{PasswordZeroizeGuard, SimulatedLockState};
 pub use rate_limit::{MAX_UNLOCK_ATTEMPTS, UNLOCK_COOLDOWN};
 #[cfg(windows)]
 pub use win32::{
+    is_lock_curtain_active as win32_is_lock_curtain_active,
     is_session_locked_or_secure_desktop as win32_is_session_locked_or_secure_desktop,
     UNLOCK_PIPE_NAME,
 };
-pub use win32_pipe::{parse_service_pipe_request, ServicePipeAction};
+pub use win32_pipe::{
+    parse_service_pipe_request, ServicePipeAction, SERVICE_PIPE_IO_TIMEOUT_MS,
+    SERVICE_UNLOCK_PIPE_TIMEOUT_MS,
+};
 #[cfg(windows)]
 pub use win32_pipe::{
-    perform_win32_unlock_on_current_thread, perform_win32_wake_on_current_thread,
+    clear_service_control_token, perform_win32_unlock_on_current_thread,
+    perform_win32_wake_on_current_thread, register_service_control_token,
 };
 
 pub const MAX_UNLOCK_PASSWORD_BYTES: usize = 256;

@@ -69,6 +69,7 @@ export interface VirtualDisplayConfigurePayload {
 
 export type VirtualDisplayDriver =
   | "vdd"
+  | "mtt-vdd"
   | "cgvirtual"
   | "xrandr"
   | "companion"

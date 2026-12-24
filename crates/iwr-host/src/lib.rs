@@ -68,8 +68,8 @@ pub use relay::{
 pub use resume::DEFAULT_DROP_AUTO_LOCK_GRACE;
 pub use text_focus::TextFocusProbeResult;
 pub use virtual_display::{
-    build_parsec_vdd_ioctl_buffers, VdHostDiagnostics, VDD_IOCTL_ADD, VDD_IOCTL_REMOVE,
-    VDD_IOCTL_UPDATE, VDD_IOCTL_VERSION,
+    build_parsec_vdd_ioctl_buffers, VdHostDiagnostics, VirtualDisplayError, VDD_IOCTL_ADD,
+    VDD_IOCTL_REMOVE, VDD_IOCTL_UPDATE, VDD_IOCTL_VERSION,
 };
 
 use crate::server::{refresh_temp_and_emit, set_perm_and_emit, start_host_server, SharedHostState};

@@ -140,6 +140,8 @@ pub enum VirtualDisplayClarity {
 #[serde(rename_all = "lowercase")]
 pub enum VirtualDisplayDriver {
     Vdd,
+    #[serde(rename = "mtt-vdd")]
+    MttVdd,
     Cgvirtual,
     Xrandr,
     Companion,
