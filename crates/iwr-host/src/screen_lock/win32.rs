@@ -33,8 +33,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::win32_logic::{
-    evaluate_win32_lock_status, interpret_wts_session_flags, is_lock_ui_exe_path,
-    select_target_wts_session_id, ForegroundWindowState,
+    classify_foreground_exe_path, evaluate_win32_lock_status, interpret_wts_session_flags,
+    is_lock_curtain_visible, select_target_wts_session_id, ForegroundWindowState,
 };
 use super::win32_pipe::{
     inject_unlock_sequence, send_pipe_unlock_request, send_pipe_wake_and_dismiss_curtain_request,
@@ -167,7 +167,7 @@ fn query_wts_session_locked() -> Option<bool> {
     }
 }
 
-fn probe_foreground_window_state() -> ForegroundWindowState {
+fn probe_foreground_window_state(on_winlogon: bool) -> ForegroundWindowState {
     // SAFETY: Inspects the foreground window's owning process image path using
     // `PROCESS_QUERY_LIMITED_INFORMATION` and always closes the opened process handle.
     unsafe {
@@ -178,26 +178,34 @@ fn probe_foreground_window_state() -> ForegroundWindowState {
         let mut pid: u32 = 0;
         let _ = GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == 0 {
-            return ForegroundWindowState::LockUi;
+            return if on_winlogon {
+                ForegroundWindowState::LockUi
+            } else {
+                ForegroundWindowState::ProtectedOrUnknown
+            };
         }
         let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if hproc.is_null() {
-            return ForegroundWindowState::LockUi;
+            return if on_winlogon {
+                ForegroundWindowState::LockUi
+            } else {
+                ForegroundWindowState::ProtectedOrUnknown
+            };
         }
         let mut buf = [0u16; 1024];
         let mut len: u32 = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len);
         let _ = CloseHandle(hproc);
         if ok == 0 {
-            return ForegroundWindowState::LockUi;
+            return if on_winlogon {
+                ForegroundWindowState::LockUi
+            } else {
+                ForegroundWindowState::ProtectedOrUnknown
+            };
         }
         let used = (len as usize).min(buf.len());
         let path = String::from_utf16_lossy(&buf[..used]);
-        if is_lock_ui_exe_path(&path) {
-            ForegroundWindowState::LockUi
-        } else {
-            ForegroundWindowState::UnlockedUserWindow
-        }
+        classify_foreground_exe_path(&path)
     }
 }
 
@@ -237,10 +245,15 @@ fn probe_input_desktop() -> InputDesktopProbe {
             let name = String::from_utf16_lossy(&name_buf[..end]);
             name.eq_ignore_ascii_case("Winlogon")
         };
-        let foreground = if is_winlogon {
+        // Attach this thread to the active input desktop BEFORE calling `GetForegroundWindow()`
+        // so both Winlogon (LockApp vs LogonUI) and Default (post-unlock return) query the live desktop.
+        let synced = iwr_input::win32::sync_thread_input_desktop();
+        let foreground = if synced {
+            probe_foreground_window_state(is_winlogon)
+        } else if is_winlogon {
             ForegroundWindowState::LockUi
         } else {
-            probe_foreground_window_state()
+            ForegroundWindowState::ProtectedOrUnknown
         };
         InputDesktopProbe {
             can_access_input_desktop: true,
@@ -268,9 +281,12 @@ pub(super) fn detect_status(allow_remote_unlock: bool) -> ScreenLockStatus {
     status
 }
 
-pub(super) fn is_winlogon_desktop() -> bool {
+pub fn is_lock_curtain_active() -> bool {
     let probe = probe_input_desktop();
-    probe.is_winlogon || probe.access_denied
+    if !probe.can_access_input_desktop {
+        return false;
+    }
+    is_lock_curtain_visible(probe.is_winlogon, probe.foreground)
 }
 
 pub fn is_session_locked_or_secure_desktop() -> bool {
@@ -278,15 +294,16 @@ pub fn is_session_locked_or_secure_desktop() -> bool {
     if probe.is_winlogon || probe.access_denied {
         return true;
     }
-    let _ = iwr_input::win32::sync_thread_input_desktop();
-    let fg = probe_foreground_window_state();
     if matches!(
-        fg,
-        ForegroundWindowState::LockUi | ForegroundWindowState::NoForeground
+        probe.foreground,
+        ForegroundWindowState::LockAppCurtain
+            | ForegroundWindowState::LogonUi
+            | ForegroundWindowState::LockUi
     ) {
         return true;
     }
     query_wts_session_locked() == Some(true)
+        && matches!(probe.foreground, ForegroundWindowState::NoForeground)
 }
 
 pub(super) fn lock_now(input: &dyn InputBackend) {
@@ -412,7 +429,14 @@ pub(super) fn attempt_unlock_os(
             iwr_input::win32::set_session_locked_hint(false);
             return UnlockAttemptOutcome::Unlocked;
         }
-        inject_unlock_sequence(password, input);
+        if !probe.is_winlogon {
+            // Without iwRemoteService, lifting LockApp switches to WinSta0\Winlogon which this
+            // unelevated process cannot access.
+            return UnlockAttemptOutcome::ServiceNotRunning;
+        }
+        if inject_unlock_sequence(password, input).is_err() {
+            return UnlockAttemptOutcome::ServiceNotRunning;
+        }
     } else {
         return UnlockAttemptOutcome::ServiceNotRunning;
     }

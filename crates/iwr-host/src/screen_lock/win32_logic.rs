@@ -1,9 +1,19 @@
 use super::ScreenLockStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ForegroundWindowState {
+pub enum ForegroundWindowState {
+    /// Windows 10/11 LockApp.exe clock/Spotlight curtain (runs on WinSta0\Winlogon!).
+    LockAppCurtain,
+    /// LogonUI.exe credential input UI.
+    LogonUi,
+    /// Legacy/generic lock UI state when specific lock process is not distinguished.
     LockUi,
+    /// No foreground window (e.g. desktop wallpaper or transitional state).
     NoForeground,
+    /// Foreground window belongs to a protected/elevated process whose image path could not
+    /// be queried by an unelevated process on the Default desktop.
+    ProtectedOrUnknown,
+    /// Regular unlocked user application window.
     UnlockedUserWindow,
 }
 
@@ -44,9 +54,37 @@ pub(super) fn interpret_wts_session_flags(
     }
 }
 
+#[cfg(test)]
 pub(super) fn is_lock_ui_exe_path(path: &str) -> bool {
+    matches!(
+        classify_foreground_exe_path(path),
+        ForegroundWindowState::LockAppCurtain | ForegroundWindowState::LogonUi
+    )
+}
+
+pub(super) fn classify_foreground_exe_path(path: &str) -> ForegroundWindowState {
     let filename = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    filename.eq_ignore_ascii_case("LockApp.exe") || filename.eq_ignore_ascii_case("LogonUI.exe")
+    if filename.eq_ignore_ascii_case("LockApp.exe") {
+        ForegroundWindowState::LockAppCurtain
+    } else if filename.eq_ignore_ascii_case("LogonUI.exe") {
+        ForegroundWindowState::LogonUi
+    } else {
+        ForegroundWindowState::UnlockedUserWindow
+    }
+}
+
+/// Returns `true` when the Windows 10/11 LockApp clock/Spotlight curtain still covers
+/// the LogonUI credential box and must be dismissed (e.g. via Space) before typing.
+///
+/// Crucially, on Windows 10/11 `LockApp.exe` runs inside `WinSta0\Winlogon`, so
+/// `is_winlogon == true` alone does NOT mean `LogonUI.exe` has focus!
+pub(super) fn is_lock_curtain_visible(is_winlogon: bool, fg: ForegroundWindowState) -> bool {
+    match fg {
+        ForegroundWindowState::LockAppCurtain => true,
+        ForegroundWindowState::LogonUi | ForegroundWindowState::UnlockedUserWindow => false,
+        ForegroundWindowState::LockUi | ForegroundWindowState::ProtectedOrUnknown => false,
+        ForegroundWindowState::NoForeground => !is_winlogon,
+    }
 }
 
 pub(super) fn evaluate_win32_lock_status(
@@ -67,12 +105,31 @@ pub(super) fn evaluate_win32_lock_status(
         }
     } else {
         match wts_locked {
-            Some(true) => foreground != ForegroundWindowState::UnlockedUserWindow,
+            Some(true) => matches!(
+                foreground,
+                ForegroundWindowState::LockAppCurtain
+                    | ForegroundWindowState::LogonUi
+                    | ForegroundWindowState::LockUi
+                    | ForegroundWindowState::NoForeground
+            ),
             Some(false) | None => false,
         }
     };
-    let requires_service = Some(!service_running && !can_access_input_desktop);
-    let can_unlock = allow_remote_unlock && (service_running || can_access_input_desktop);
+    // On Windows 10/11, unlocking a locked session requires injecting credentials onto the
+    // `WinSta0\Winlogon` secure desktop. A standard (non-SYSTEM) process on `Default` cannot
+    // follow the transition to `Winlogon` once LockApp lifts, so remote unlock requires
+    // `iwRemoteService` unless this process itself can access `Winlogon`.
+    let can_reach_secure_desktop = service_running || (can_access_input_desktop && is_winlogon);
+    let requires_service = if locked {
+        Some(!can_reach_secure_desktop)
+    } else {
+        Some(!service_running && !can_access_input_desktop)
+    };
+    let can_unlock = allow_remote_unlock && if locked {
+        can_reach_secure_desktop
+    } else {
+        service_running || can_access_input_desktop
+    };
     ScreenLockStatus {
         locked,
         can_unlock,

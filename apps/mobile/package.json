@@ -1,6 +1,6 @@
 {
   "name": "@iwr/mobile",
-  "version": "3.1.7",
+  "version": "3.1.8",
   "private": true,
   "type": "module",
   "description": "iwRemote iOS & Android controller (Capacitor 7). Native projects are generated via cap add ios / cap add android.",

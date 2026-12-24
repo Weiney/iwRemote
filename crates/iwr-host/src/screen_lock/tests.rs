@@ -274,23 +274,24 @@ fn win32_unlock_sequence_omits_escape_clears_field_types_per_char_and_submits() 
     use iwr_input::RecordedInputOp;
     use std::cell::Cell;
 
-    // Case 1: Starts on LockApp (Default desktop), transitions to Winlogon after second Space (>750ms).
+    // Case 1: Starts on LockApp curtain (Default or Winlogon desktop), transitions to LogonUI after second Space (>750ms).
     let input = FakeInputBackend::with_log_path(None);
     let polls = Cell::new(0u32);
     let caps_cleared = Cell::new(0u32);
-    win32_pipe::drive_win32_unlock_sequence_with(
+    let res = win32_pipe::drive_win32_unlock_sequence_with(
         "Ab!9",
         &input,
         || {
             let n = polls.get();
             polls.set(n + 1);
-            // Initial check (0) = false, first 11 poll ticks (1..=11) = false, 12th poll = true (Winlogon)
-            n >= 12
+            // Initial check (0) = true (curtain visible), first 11 poll ticks (1..=11) = true, 12th poll = false (LogonUI focused)
+            n < 12
         },
         || true,
         || caps_cleared.set(caps_cleared.get() + 1),
         |_| {},
     );
+    assert_eq!(res, Ok(()));
     let ops = input.ops();
     assert_eq!(caps_cleared.get(), 1);
     assert!(
@@ -309,7 +310,7 @@ fn win32_unlock_sequence_omits_escape_clears_field_types_per_char_and_submits() 
                 code: "Space".to_string(),
                 down: false,
             },
-            // Second Space sent at >= 750ms while still on LockApp
+            // Second Space sent at >= 750ms while curtain is still visible
             RecordedInputOp::Key {
                 code: "Space".to_string(),
                 down: true,
@@ -365,24 +366,25 @@ fn win32_unlock_sequence_omits_escape_clears_field_types_per_char_and_submits() 
         ]
     );
 
-    // Case 2: Already on Winlogon -> must NOT send Space into the focused PasswordBox.
+    // Case 2: Already on LogonUI (curtain not visible) -> must NOT send Space into the focused PasswordBox.
     let input2 = FakeInputBackend::with_log_path(None);
     let caps_cleared2 = Cell::new(0u32);
-    win32_pipe::drive_win32_unlock_sequence_with(
+    let res2 = win32_pipe::drive_win32_unlock_sequence_with(
         "Xy",
         &input2,
-        || true,
+        || false,
         || true,
         || caps_cleared2.set(caps_cleared2.get() + 1),
         |_| {},
     );
+    assert_eq!(res2, Ok(()));
     let ops2 = input2.ops();
     assert_eq!(caps_cleared2.get(), 1);
     assert!(
         !ops2
             .iter()
             .any(|op| matches!(op, RecordedInputOp::Key { code, .. } if code == "Space")),
-        "Must NOT send Space when already on Winlogon desktop"
+        "Must NOT send Space when LogonUI is already focused"
     );
     assert_eq!(
         ops2,
@@ -427,6 +429,71 @@ fn win32_unlock_sequence_omits_escape_clears_field_types_per_char_and_submits() 
             },
         ]
     );
+
+    // Case 3: sync_desktop_fn() returns false -> MUST abort cleanly with Err and never type the password.
+    let input3 = FakeInputBackend::with_log_path(None);
+    let res3 = win32_pipe::drive_win32_unlock_sequence_with(
+        "Secret123!",
+        &input3,
+        || false,
+        || false,
+        || {},
+        |_| {},
+    );
+    assert!(res3.is_err(), "sync_desktop failure must abort unlock sequence");
+    assert!(
+        input3.ops().is_empty(),
+        "must not emit any password keystrokes when desktop attach fails"
+    );
+}
+
+#[test]
+fn win32_lock_curtain_detection_distinguishes_lockapp_from_logonui_on_winlogon() {
+    use win32_logic::{
+        classify_foreground_exe_path, is_lock_curtain_visible, ForegroundWindowState,
+    };
+
+    assert_eq!(
+        classify_foreground_exe_path(
+            r"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe"
+        ),
+        ForegroundWindowState::LockAppCurtain
+    );
+    assert_eq!(
+        classify_foreground_exe_path(r"C:\Windows\System32\LogonUI.exe"),
+        ForegroundWindowState::LogonUi
+    );
+    assert_eq!(
+        classify_foreground_exe_path(r"C:\Windows\explorer.exe"),
+        ForegroundWindowState::UnlockedUserWindow
+    );
+
+    // Win10/11 LockApp.exe curtain running on Winlogon desktop STILL needs Space to dismiss!
+    assert!(is_lock_curtain_visible(
+        true,
+        ForegroundWindowState::LockAppCurtain
+    ));
+    // LogonUI.exe on Winlogon desktop already shows PasswordBox -> do NOT press Space.
+    assert!(!is_lock_curtain_visible(true, ForegroundWindowState::LogonUi));
+    // Default desktop always means curtain has not transitioned to LogonUI yet.
+    assert!(is_lock_curtain_visible(
+        false,
+        ForegroundWindowState::LockAppCurtain
+    ));
+    assert!(is_lock_curtain_visible(
+        false,
+        ForegroundWindowState::NoForeground
+    ));
+}
+
+#[test]
+fn win32_unlock_pipe_timeout_exceeds_unlock_sequence_duration() {
+    const {
+        assert!(SERVICE_UNLOCK_PIPE_TIMEOUT_MS >= 8_000);
+        assert!(SERVICE_PIPE_IO_TIMEOUT_MS == 1_200);
+    }
+    assert!(std::hint::black_box(SERVICE_UNLOCK_PIPE_TIMEOUT_MS) >= 8_000);
+    assert_eq!(std::hint::black_box(SERVICE_PIPE_IO_TIMEOUT_MS), 1_200);
 }
 
 #[test]
@@ -556,9 +623,27 @@ fn service_pipe_request_parser_handles_wake_legacy_unlock_and_errors() {
             session_id: Some(1),
         })
     );
+    assert_eq!(
+        parse_service_pipe_request(
+            br#"{"op":"register-control-token","token":"0123456789abcdef0123456789abcdef","ttlMs":60000,"sessionId":1}"#
+        ),
+        Ok(ServicePipeAction::RegisterControlToken {
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            ttl_ms: Some(60_000),
+            session_id: Some(1),
+        })
+    );
+    assert_eq!(
+        parse_service_pipe_request(br#"{"op":"clear-control-token","sessionId":1}"#),
+        Ok(ServicePipeAction::ClearControlToken {
+            session_id: Some(1),
+        })
+    );
 
     for invalid in [
         br#"{"op":"unlock"}"#.as_slice(),
+        br#"{"op":"register-control-token"}"#.as_slice(),
+        br#"{"op":"register-control-token","token":"short"}"#.as_slice(),
         br#"{}"#.as_slice(),
         br#"{"op":"reboot"}"#.as_slice(),
         b"not-json".as_slice(),
@@ -683,12 +768,22 @@ fn win32_evaluate_lock_status_covers_rdp_lockapp_winlogon_and_uac_cases() {
     );
 
     // 3. Windows 10/11 LockApp.exe Spotlight curtain or NoForeground transition on "Default"
+    // Without iwRemoteService running, unlock requires service so requires_service=true, can_unlock=false.
     for fg in [
+        ForegroundWindowState::LockAppCurtain,
         ForegroundWindowState::LockUi,
         ForegroundWindowState::NoForeground,
     ] {
         assert_eq!(
             evaluate_win32_lock_status(true, Some(true), true, false, false, fg, false),
+            ScreenLockStatus {
+                locked: true,
+                can_unlock: false,
+                requires_service: Some(true),
+            }
+        );
+        assert_eq!(
+            evaluate_win32_lock_status(true, Some(true), true, false, false, fg, true),
             ScreenLockStatus {
                 locked: true,
                 can_unlock: true,
@@ -699,6 +794,25 @@ fn win32_evaluate_lock_status_covers_rdp_lockapp_winlogon_and_uac_cases() {
         assert!(!evaluate_win32_lock_status(true, Some(false), true, false, false, fg, false).locked);
         assert!(!evaluate_win32_lock_status(true, None, true, false, false, fg, false).locked);
     }
+
+    // 3b. Unlocked Default desktop with elevated foreground window (OpenProcess denied -> ProtectedOrUnknown)
+    // must NOT pin locked=true even if WTS hint is transiently stale.
+    assert_eq!(
+        evaluate_win32_lock_status(
+            true,
+            Some(true),
+            true,
+            false,
+            false,
+            ForegroundWindowState::ProtectedOrUnknown,
+            false,
+        ),
+        ScreenLockStatus {
+            locked: false,
+            can_unlock: true,
+            requires_service: Some(false),
+        }
+    );
 
     // 4. Winlogon secure desktop as standard user (access denied, !can_access_input_desktop)
     for wts in [Some(true), None] {

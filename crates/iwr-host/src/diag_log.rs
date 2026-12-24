@@ -4,15 +4,17 @@
 //! session mode, codec transitions, ABR tier changes, backpressure stalls, and audio state).
 //! Never records passwords, tokens, IP addresses, clipboard contents, or personal identifiers.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_DIAG_LOG_MAX_BYTES: u64 = 512 * 1024;
 pub const DEFAULT_DIAG_LOG_MAX_BACKUPS: usize = 2;
 const MIN_DIAG_LOG_MAX_BYTES: u64 = 1024;
+const MAX_RATE_LIMIT_KEYS: usize = 128;
 
 struct ActiveDiagFile {
     path: PathBuf,
@@ -108,11 +110,15 @@ impl ActiveDiagFile {
 
 pub struct DiagnosticLogger {
     inner: Option<Mutex<ActiveDiagFile>>,
+    rate_limits: Mutex<HashMap<String, Instant>>,
 }
 
 impl DiagnosticLogger {
     pub fn disabled() -> Self {
-        Self { inner: None }
+        Self {
+            inner: None,
+            rate_limits: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn new(path: Option<PathBuf>) -> Self {
@@ -131,6 +137,7 @@ impl DiagnosticLogger {
                     max_file_bytes,
                     max_backups,
                 ))),
+                rate_limits: Mutex::new(HashMap::new()),
             },
             None => Self::disabled(),
         }
@@ -156,6 +163,38 @@ impl DiagnosticLogger {
         let line = format!("{ts_ms} {event} {clean_details}\n");
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.append_line(&line);
+    }
+
+    /// Logs an event at most once per `min_interval` for the given `key`.
+    /// Returns `true` if the event was emitted, `false` if suppressed or disabled.
+    pub fn log_event_rate_limited(
+        &self,
+        key: &str,
+        min_interval: Duration,
+        event: &str,
+        details: &str,
+    ) -> bool {
+        if self.inner.is_none() {
+            return false;
+        }
+        let now = Instant::now();
+        {
+            let mut limits = self.rate_limits.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&last) = limits.get(key) {
+                if now.saturating_duration_since(last) < min_interval {
+                    return false;
+                }
+            }
+            if limits.len() >= MAX_RATE_LIMIT_KEYS && !limits.contains_key(key) {
+                limits.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+                if limits.len() >= MAX_RATE_LIMIT_KEYS {
+                    limits.clear();
+                }
+            }
+            limits.insert(key.to_string(), now);
+        }
+        self.log_event(event, details);
+        true
     }
 }
 
@@ -241,6 +280,37 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("codec_switch sid=abc from=h264 to=tiled"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rate_limited_events_suppress_bursts_per_key() {
+        let dir = temp_log_dir("rate-limit");
+        let log_path = dir.join("diag.log");
+        let logger = DiagnosticLogger::with_limits(Some(log_path.clone()), 4096, 1);
+
+        assert!(logger.log_event_rate_limited(
+            "uipi:5",
+            Duration::from_secs(10),
+            "win32_input_uipi_denied",
+            "win32_error=5"
+        ));
+        assert!(!logger.log_event_rate_limited(
+            "uipi:5",
+            Duration::from_secs(10),
+            "win32_input_uipi_denied",
+            "win32_error=5"
+        ));
+        assert!(logger.log_event_rate_limited(
+            "uipi:other",
+            Duration::from_secs(10),
+            "win32_input_uipi_denied",
+            "win32_error=1400"
+        ));
+
+        let text = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(text.lines().count(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

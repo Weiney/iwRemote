@@ -27,12 +27,12 @@ use iwr_protocol::{
     HelloHostInfo, HostCapabilities, HostHello, HostHelloTag, HostInfoPayload, IdentityKeypair,
     InputEvent, NoticeLevel, PenPhase, Permissions, Platform, PrivacyCurtainPolicy, QualitySettings,
     ScreenshotChunkHeader, SessionMode, SpecialAction, TempPasswordPolicy, TerminalDataHeader,
-    VideoFrameHeader, VirtualDisplayAction, VirtualDisplayClarity, VirtualDisplayPreset,
-    WindowWorkbenchAction, CHAN_CLIPBOARD_IMAGE, CHAN_CONTROL, CHAN_FILE, CHAN_INPUT,
-    CHAN_SCREENSHOT, CHAN_TERMINAL, CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_CHUNKS,
-    CLIPBOARD_IMAGE_SLICE_BYTES, FILE_CHUNK_BYTES, FILE_DOWNLOAD_WINDOW_BYTES,
-    MAX_INFLIGHT_VIDEO_FRAMES, PBKDF2_ITERATIONS, PROTOCOL_VERSION, SCREENSHOT_MAX_BYTES,
-    SCREENSHOT_SLICE_BYTES,
+    VideoFrameHeader, VirtualDisplayAction, VirtualDisplayClarity, VirtualDisplayDriver,
+    VirtualDisplayPreset, WindowWorkbenchAction, CHAN_CLIPBOARD_IMAGE, CHAN_CONTROL, CHAN_FILE,
+    CHAN_INPUT, CHAN_SCREENSHOT, CHAN_TERMINAL, CLIPBOARD_IMAGE_MAX_BYTES,
+    CLIPBOARD_IMAGE_MAX_CHUNKS, CLIPBOARD_IMAGE_SLICE_BYTES, FILE_CHUNK_BYTES,
+    FILE_DOWNLOAD_WINDOW_BYTES, MAX_INFLIGHT_VIDEO_FRAMES, PBKDF2_ITERATIONS, PROTOCOL_VERSION,
+    SCREENSHOT_MAX_BYTES, SCREENSHOT_SLICE_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
@@ -81,8 +81,8 @@ use crate::snug_bridge::{
 };
 use crate::terminal::{SessionTerminalState, TerminalOpenRequest, TerminalOutbound};
 use crate::virtual_display::{
-    crop_rgba_frame, preset_dimensions, VdHostDiagnostics, VirtualDisplayManager,
-    VirtualViewportCrop,
+    crop_rgba_frame, preset_dimensions, VdHostDiagnostics, VirtualDisplayError,
+    VirtualDisplayManager, VirtualViewportCrop,
 };
 use crate::window_restore::WindowRestoreManager;
 use crate::workbench::WorkbenchManager;
@@ -167,6 +167,15 @@ struct LiveSessionRecord {
     local_emergency_exit_triggered: bool,
 }
 
+#[derive(Debug, Clone)]
+struct DeferredVirtualDisplaySpec {
+    width: Option<u32>,
+    height: Option<u32>,
+    scale_factor: Option<f64>,
+    preset: Option<VirtualDisplayPreset>,
+    clarity: Option<VirtualDisplayClarity>,
+}
+
 pub(crate) struct SharedHostState {
     pub bound_port: u16,
     pub identity: IdentityKeypair,
@@ -192,6 +201,15 @@ pub(crate) struct SharedHostState {
     keep_awake_sync_lock: Mutex<()>,
     was_locked_on_connect: AtomicBool,
     pending_temp_pw_rotate_on_control_idle: AtomicBool,
+    deferred_virtual_displays: Mutex<HashMap<String, DeferredVirtualDisplaySpec>>,
+    #[cfg(test)]
+    defer_windows_vd_on_lock_override: AtomicBool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    uipi_notice_sent: AtomicBool,
+    #[cfg(windows)]
+    uipi_fallback_token: Mutex<Option<String>>,
+    #[cfg(windows)]
+    uipi_token_last_registered: Mutex<Option<Instant>>,
     pub workbench: Arc<WorkbenchManager>,
     pub window_restore: Arc<WindowRestoreManager>,
     pub files: Arc<FileTransferManager>,
@@ -576,6 +594,139 @@ impl SharedHostState {
             .unwrap_or_else(|e| e.into_inner());
         let active = !self.is_shutting_down() && self.has_active_desktop_sessions();
         self.screen_lock.set_session_keep_awake(active);
+        self.sync_win32_uipi_fallback_token_locked(false);
+    }
+
+    #[cfg(windows)]
+    fn generate_uipi_control_token() -> String {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let mut hex = String::with_capacity(64);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
+    #[cfg(windows)]
+    fn has_active_authenticated_control_sessions(&self) -> bool {
+        if self.is_shutting_down() {
+            return false;
+        }
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().any(|r| {
+            r.authenticated && r.summary.mode == SessionMode::Control && r.permissions.control
+        })
+    }
+
+    /// Synchronizes the host-issued control-session token used to authorize SYSTEM
+    /// `--winlogon-worker` UIPI fallback input when an authenticated Control session is active.
+    #[cfg(windows)]
+    fn sync_win32_uipi_fallback_token_locked(&self, only_if_refresh_due: bool) {
+        const TOKEN_TTL_MS: u64 = 90_000;
+        const TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+        if self.fake_capture || self.fake_input.is_some() {
+            return;
+        }
+        let has_control = self.has_active_authenticated_control_sessions();
+        if has_control {
+            let mut tok_guard = self
+                .uipi_fallback_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut last_reg = self
+                .uipi_token_last_registered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let fresh_token = if tok_guard.is_none() {
+                *tok_guard = Some(Self::generate_uipi_control_token());
+                true
+            } else {
+                false
+            };
+            let refresh_due = last_reg
+                .map(|t| t.elapsed() >= TOKEN_REFRESH_INTERVAL)
+                .unwrap_or(true);
+            if !fresh_token && only_if_refresh_due && !refresh_due {
+                return;
+            }
+            if let Some(token) = tok_guard.clone() {
+                iwr_input::win32::set_uipi_fallback_token(Some(token.clone()));
+                if crate::screen_lock::register_service_control_token(&token, TOKEN_TTL_MS).is_ok()
+                {
+                    *last_reg = Some(Instant::now());
+                }
+            }
+        } else {
+            let had_token = {
+                let mut tok_guard = self
+                    .uipi_fallback_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(mut old) = tok_guard.take() {
+                    // SAFETY: Overwriting UTF-8 bytes with 0x00 preserves valid UTF-8 before dropping.
+                    unsafe {
+                        old.as_bytes_mut().fill(0);
+                    }
+                    old.clear();
+                    true
+                } else {
+                    false
+                }
+            };
+            *self
+                .uipi_token_last_registered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.uipi_notice_sent.store(false, Ordering::Release);
+            iwr_input::win32::set_uipi_fallback_token(None);
+            if had_token || !only_if_refresh_due {
+                let _ = crate::screen_lock::clear_service_control_token();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn sync_win32_uipi_fallback_token_locked(&self, _only_if_refresh_due: bool) {}
+
+    pub(crate) fn refresh_win32_uipi_fallback_token_if_due(&self) {
+        let _guard = self
+            .keep_awake_sync_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.sync_win32_uipi_fallback_token_locked(true);
+    }
+
+    fn should_defer_windows_vd_on_lock(&self) -> bool {
+        #[cfg(test)]
+        if self.defer_windows_vd_on_lock_override.load(Ordering::Acquire) {
+            return true;
+        }
+        cfg!(windows) && !self.fake_capture
+    }
+
+    fn set_deferred_virtual_display(&self, session_id: &str, spec: DeferredVirtualDisplaySpec) {
+        self.deferred_virtual_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), spec);
+    }
+
+    fn take_deferred_virtual_display(&self, session_id: &str) -> Option<DeferredVirtualDisplaySpec> {
+        self.deferred_virtual_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+    }
+
+    fn clear_deferred_virtual_display(&self, session_id: &str) {
+        self.deferred_virtual_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
     }
 
     /// Atomically verifies the reciprocal-control / self-connection loop guard while
@@ -894,6 +1045,7 @@ impl SharedHostState {
     }
 
     fn remove_session_record(&self, session_id: &str) -> RemovedSessionInfo {
+        self.clear_deferred_virtual_display(session_id);
         let (removed, info) = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let prev = guard.remove(session_id);
@@ -1351,6 +1503,21 @@ impl SharedHostState {
         }
         self.privacy_curtain.get().shutdown();
         self.screen_lock.set_session_keep_awake(false);
+        self.deferred_virtual_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        {
+            let _guard = self
+                .keep_awake_sync_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.sync_win32_uipi_fallback_token_locked(false);
+        }
+        #[cfg(windows)]
+        if !self.fake_capture && self.fake_input.is_none() {
+            iwr_input::win32::set_input_diag_callback(None);
+        }
         self.sync_snug_observation();
         if !self.fake_capture {
             let physical_displays = self.refresh_displays_blocking();
@@ -1497,6 +1664,14 @@ pub(crate) fn start_host_server(
         keep_awake_sync_lock: Mutex::new(()),
         was_locked_on_connect: AtomicBool::new(false),
         pending_temp_pw_rotate_on_control_idle: AtomicBool::new(false),
+        deferred_virtual_displays: Mutex::new(HashMap::new()),
+        #[cfg(test)]
+        defer_windows_vd_on_lock_override: AtomicBool::new(false),
+        uipi_notice_sent: AtomicBool::new(false),
+        #[cfg(windows)]
+        uipi_fallback_token: Mutex::new(None),
+        #[cfg(windows)]
+        uipi_token_last_registered: Mutex::new(None),
         workbench,
         window_restore,
         files,
@@ -1520,6 +1695,65 @@ pub(crate) fn start_host_server(
     });
 
     let _ = shared.self_weak.set(Arc::downgrade(&shared));
+    #[cfg(windows)]
+    if !use_fake_input {
+        let weak_for_input_diag = Arc::downgrade(&shared);
+        iwr_input::win32::set_input_diag_callback(Some(Arc::new(move |ev| {
+            let Some(st) = weak_for_input_diag.upgrade() else {
+                return;
+            };
+            match ev {
+                iwr_input::Win32InputDiagEvent::UipiDenied {
+                    win32_error,
+                    fallback_attempted,
+                    fallback_ok,
+                } => {
+                    st.diag_log.log_event_rate_limited(
+                        "win32_uipi_denied",
+                        Duration::from_secs(10),
+                        "win32_input_uipi_denied",
+                        &format!(
+                            "win32_error={win32_error} fallback_attempted={fallback_attempted} fallback_ok={fallback_ok}"
+                        ),
+                    );
+                    if fallback_attempted && fallback_ok {
+                        st.diag_log.log_event_rate_limited(
+                            "win32_worker_fallback",
+                            Duration::from_secs(30),
+                            "win32_input_worker_fallback",
+                            &format!("uipi=true win32_error={win32_error} ok=true"),
+                        );
+                    }
+                    if !fallback_ok && !st.uipi_notice_sent.swap(true, Ordering::AcqRel) {
+                        st.broadcast_control(
+                            &DirectControlMsg::Notice {
+                                level: NoticeLevel::Warn,
+                                code: "win32_input_uipi_blocked".to_string(),
+                                text: "当前被控窗口为管理员权限窗口，系统已拦截远程键鼠输入。请启用 iwRemoteService 锁屏穿透服务或以管理员身份运行被控端。".to_string(),
+                            },
+                            None,
+                        );
+                    }
+                }
+                iwr_input::Win32InputDiagEvent::SendInputError { win32_error } => {
+                    st.diag_log.log_event_rate_limited(
+                        "win32_send_input_failed",
+                        Duration::from_secs(10),
+                        "win32_send_input_error",
+                        &format!("win32_error={win32_error}"),
+                    );
+                }
+                iwr_input::Win32InputDiagEvent::WorkerFallbackUsed { uipi, ok } => {
+                    st.diag_log.log_event_rate_limited(
+                        "win32_worker_fallback_used",
+                        Duration::from_secs(30),
+                        "win32_input_worker_fallback",
+                        &format!("uipi={uipi} ok={ok}"),
+                    );
+                }
+            }
+        })));
+    }
     if shared.dock_autohide.has_pending_restore() {
         schedule_macos_dock_restore_retry_if_needed(&shared);
     }
@@ -3675,8 +3909,21 @@ where
         let ts = term_state.clone();
         let fs = file_state.clone();
         let dl = active_downloads.clone();
+        let d_tx = display_tx.clone();
         Some(tokio::spawn(async move {
-            run_video_loop(vs, st, c_tx, v_tx, v_stop_rx, initial_lock_status, ts, fs, dl).await;
+            run_video_loop(
+                vs,
+                st,
+                c_tx,
+                v_tx,
+                v_stop_rx,
+                initial_lock_status,
+                ts,
+                fs,
+                dl,
+                d_tx,
+            )
+            .await;
         }))
     } else {
         None
@@ -4464,6 +4711,107 @@ fn teardown_session_virtual_display_and_restore_windows(
     displays
 }
 
+fn should_defer_windows_vd_ensure_while_locked(
+    defer_windows_vd_on_lock: bool,
+    screen_locked: bool,
+) -> bool {
+    screen_locked && defer_windows_vd_on_lock
+}
+
+fn format_virtual_display_error_notice(
+    err: &VirtualDisplayError,
+    is_macos: bool,
+    is_windows: bool,
+    snug_installed: bool,
+) -> (NoticeLevel, &'static str, String) {
+    match err {
+        VirtualDisplayError::ScreenLocked => (
+            NoticeLevel::Info,
+            "virtual_display_deferred_locked",
+            "请先解锁电脑，解锁后将自动切换至虚拟屏".to_string(),
+        ),
+        VirtualDisplayError::DriverNotInstalled => {
+            let text = if is_macos {
+                if snug_installed {
+                    "Snug 已运行但未检测到启用的虚拟屏，请在 Mac 菜单栏 Snug 图标中开启手机屏或平板屏"
+                        .to_string()
+                } else {
+                    "未检测到开源 Snug 虚拟屏应用，请先在 Mac 安装并运行 Snug.app（github.com/zephyr4123/snug）"
+                        .to_string()
+                }
+            } else if is_windows {
+                "被控电脑尚未安装虚拟屏驱动（Parsec VDD / Virtual-Display-Driver），已自动回退至实体屏幕。可在被控电脑端首页打开「虚拟屏配置引导」完成安装。"
+                    .to_string()
+            } else {
+                "当前被控主机未启用虚拟显示器，已自动回退至实体屏幕。".to_string()
+            };
+            (NoticeLevel::Warn, "virtual_display_unavailable", text)
+        }
+        VirtualDisplayError::DriverHandleStale { win32_error } => {
+            let code_suffix = win32_error
+                .map(|c| format!("（错误码 {c}）"))
+                .unwrap_or_default();
+            (
+                NoticeLevel::Warn,
+                "virtual_display_driver_error",
+                format!(
+                    "虚拟屏驱动已安装，但设备通信句柄失效{code_suffix}，已回退至实体屏幕。请重试或在被控端重新启用虚拟屏驱动。"
+                ),
+            )
+        }
+        VirtualDisplayError::ActivationTimeout { driver } => {
+            let driver_label = match driver {
+                VirtualDisplayDriver::Vdd => "Parsec VDD",
+                VirtualDisplayDriver::MttVdd => "Virtual Display Driver (HDR)",
+                VirtualDisplayDriver::Cgvirtual => "CGVirtualDisplay",
+                VirtualDisplayDriver::Xrandr => "xrandr",
+                VirtualDisplayDriver::Companion => "外接虚拟副屏",
+                VirtualDisplayDriver::Simulated => "内置模拟驱动",
+                VirtualDisplayDriver::None => "虚拟屏驱动",
+            };
+            (
+                NoticeLevel::Warn,
+                "virtual_display_activation_timeout",
+                format!(
+                    "虚拟屏驱动（{driver_label}）已安装，但系统未在超时内激活扩展屏幕，已回退至实体屏幕。请确认 Windows 显示模式为「扩展这些显示器」后重试。"
+                ),
+            )
+        }
+        VirtualDisplayError::PipePermissionOrBusy { win32_error } => {
+            let code_suffix = win32_error
+                .map(|c| format!("（错误码 {c}）"))
+                .unwrap_or_default();
+            (
+                NoticeLevel::Warn,
+                "virtual_display_pipe_error",
+                format!(
+                    "虚拟屏驱动控制管道访问失败或繁忙{code_suffix}，已回退至实体屏幕。请检查虚拟屏驱动服务权限或稍后重试。"
+                ),
+            )
+        }
+        VirtualDisplayError::MaxDisplaysReached => (
+            NoticeLevel::Warn,
+            "virtual_display_limit_reached",
+            "虚拟屏数量已达上限，无法创建更多虚拟屏，已保持当前显示设置。".to_string(),
+        ),
+        VirtualDisplayError::ResizeFailed { win32_error } => {
+            let code_suffix = win32_error
+                .map(|c| format!("（错误码 {c}）"))
+                .unwrap_or_default();
+            (
+                NoticeLevel::Warn,
+                "virtual_display_resize_failed",
+                format!("虚拟屏分辨率调整失败{code_suffix}，已保持当前显示设置。"),
+            )
+        }
+        VirtualDisplayError::BackendUnavailable { .. } => (
+            NoticeLevel::Warn,
+            "virtual_display_backend_error",
+            "当前主机虚拟屏后端暂不可用，已回退至实体屏幕。".to_string(),
+        ),
+    }
+}
+
 async fn execute_display_task(
     session_id: &str,
     task: DisplayTask,
@@ -4542,6 +4890,174 @@ async fn execute_display_task(
                 defer_unsettled_snug: !state.fake_capture
                     && video_state.session_started_at.elapsed() < Duration::from_millis(3500),
             }) else {
+                // If a Windows/VDD virtual display request was deferred while the host was locked
+                // (or the session prefers a virtual display on Windows after unlock), create and
+                // switch to it now automatically.
+                let deferred_spec = state.take_deferred_virtual_display(session_id).or_else(|| {
+                    let windows_auto = cfg!(windows)
+                        && !state.fake_capture
+                        && !video_state.active_is_virtual.load(Ordering::Acquire)
+                        && !state.virtual_display.has_session(session_id)
+                        && state.virtual_display.is_supported();
+                    if windows_auto {
+                        Some(DeferredVirtualDisplaySpec {
+                            width: viewport_snap.as_ref().map(|v| v.width),
+                            height: viewport_snap.as_ref().map(|v| v.height),
+                            scale_factor: viewport_snap.as_ref().map(|v| v.scale_factor),
+                            preset: Some(VirtualDisplayPreset::Auto),
+                            clarity: None,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let Some(spec) = deferred_spec {
+                    let st_vd = state.clone();
+                    let sid_vd = session_id.to_string();
+                    let stop_vd = session_stop_rx.clone();
+                    let created = tokio::task::spawn_blocking(move || {
+                        if *stop_vd.borrow() || st_vd.is_shutting_down() {
+                            return None;
+                        }
+                        let pre = st_vd.refresh_displays_blocking();
+                        st_vd.window_restore.observe_physical_windows(&pre);
+                        let res = st_vd.virtual_display.ensure_for_session_with_clarity_result(
+                            &sid_vd,
+                            spec.preset,
+                            spec.clarity,
+                            spec.width,
+                            spec.height,
+                            spec.scale_factor,
+                        );
+                        if *stop_vd.borrow() || st_vd.is_shutting_down() {
+                            if res.is_ok() {
+                                st_vd.virtual_display.remove_for_session(&sid_vd);
+                            }
+                            return None;
+                        }
+                        let fresh = st_vd.refresh_displays_blocking();
+                        Some((res, fresh))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some((res, fresh_displays)) = created {
+                        match res {
+                            Ok(chosen) => {
+                                if video_state.screen_locked.load(Ordering::Acquire) {
+                                    // Re-locked mid-creation: tear down immediately so no slot leaks
+                                    // and keep the deferred request for the next unlock.
+                                    let st_rm = state.clone();
+                                    let sid_rm = session_id.to_string();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        st_rm.virtual_display.remove_for_session(&sid_rm);
+                                    })
+                                    .await;
+                                    state.set_deferred_virtual_display(session_id, spec);
+                                    return;
+                                }
+                                let next_id = chosen.id.clone();
+                                let commit_epoch = {
+                                    let _commit_guard = video_state
+                                        .display_commit_lock
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if video_state
+                                        .display_reconcile_epoch
+                                        .load(Ordering::Acquire)
+                                        != epoch_before
+                                        || video_state.user_selected_display.load(Ordering::Acquire)
+                                        || video_state.screen_locked.load(Ordering::Acquire)
+                                    {
+                                        None
+                                    } else {
+                                        video_state.active_is_virtual.store(true, Ordering::Release);
+                                        *video_state
+                                            .active_display_id
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner()) = next_id.clone();
+                                        *video_state
+                                            .last_announced_displays
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            fresh_displays.clone();
+                                        let next_epoch = video_state
+                                            .display_reconcile_epoch
+                                            .fetch_add(1, Ordering::AcqRel)
+                                            + 1;
+                                        state.set_session_active_display(
+                                            session_id,
+                                            next_id.clone(),
+                                        );
+                                        Some(next_epoch)
+                                    }
+                                };
+                                let st_sync = state.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    st_sync.sync_snug_observation()
+                                })
+                                .await;
+                                if let Some(ce) = commit_epoch {
+                                    let _commit_guard = video_state
+                                        .display_commit_lock
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if video_state
+                                        .display_reconcile_epoch
+                                        .load(Ordering::Acquire)
+                                        == ce
+                                    {
+                                        video_state.force_refresh.store(true, Ordering::Release);
+                                        video_state.wake_notify.notify_waiters();
+                                        state.emit_event(HostRuntimeEvent::VirtualDisplayChanged {
+                                            status: state.virtual_display_status(),
+                                        });
+                                        send_control_msg(
+                                            out_tx,
+                                            &DirectControlMsg::DisplayChanged {
+                                                displays: state
+                                                    .advertised_displays(&fresh_displays),
+                                                active_display_id: next_id,
+                                            },
+                                        );
+                                    }
+                                }
+                                state.window_restore.schedule_compositor_heal();
+                                return;
+                            }
+                            Err(err) => {
+                                state.diag_log.log_event(
+                                    "virtual_display_error",
+                                    &format!(
+                                        "sid={session_id} action=reconcile_after_unlock stage={} win32_error={:?}",
+                                        err.stage(),
+                                        err.win32_error()
+                                    ),
+                                );
+                                video_state
+                                    .wants_virtual_display
+                                    .store(false, Ordering::Release);
+                                state.set_session_wants_virtual_display(session_id, false);
+                                let (level, code, text) = format_virtual_display_error_notice(
+                                    &err,
+                                    cfg!(target_os = "macos"),
+                                    cfg!(windows),
+                                    is_snug_installed(),
+                                );
+                                send_control_msg(
+                                    out_tx,
+                                    &DirectControlMsg::Notice {
+                                        level,
+                                        code: code.to_string(),
+                                        text,
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
                 let st_sync = state.clone();
                 let _ = tokio::task::spawn_blocking(move || st_sync.sync_snug_observation()).await;
                 return;
@@ -4638,6 +5154,7 @@ async fn execute_display_task(
             state.window_restore.schedule_compositor_heal();
         }
         DisplayTask::SelectDisplay { display_id } => {
+            state.clear_deferred_virtual_display(session_id);
             video_state
                 .display_reconcile_epoch
                 .fetch_add(1, Ordering::AcqRel);
@@ -4834,8 +5351,9 @@ async fn execute_display_task(
                     displays: Vec<DisplayInfo>,
                     emit_snug_toast: bool,
                 },
+                DeferredLocked,
                 NoChange,
-                Unavailable,
+                Failed(VirtualDisplayError),
             }
 
             video_state
@@ -4847,6 +5365,7 @@ async fn execute_display_task(
                     .store(true, Ordering::Release);
                 state.set_session_wants_virtual_display(session_id, true);
             } else if matches!(action, VirtualDisplayAction::Remove) {
+                state.clear_deferred_virtual_display(session_id);
                 video_state
                     .wants_virtual_display
                     .store(false, Ordering::Release);
@@ -4894,6 +5413,24 @@ async fn execute_display_task(
                             }
                             st.sync_snug_observation();
                             return VdOutcome::NoChange;
+                        }
+                        if !snug_active
+                            && should_defer_windows_vd_ensure_while_locked(
+                                st.should_defer_windows_vd_on_lock(),
+                                screen_locked,
+                            )
+                        {
+                            st.set_deferred_virtual_display(
+                                &sid,
+                                DeferredVirtualDisplaySpec {
+                                    width,
+                                    height,
+                                    scale_factor,
+                                    preset,
+                                    clarity,
+                                },
+                            );
+                            return VdOutcome::DeferredLocked;
                         }
                         st.window_restore.observe_physical_windows(&current_displays);
                         let (target_w, target_h, target_scale) = match preset {
@@ -5033,12 +5570,28 @@ async fn execute_display_task(
                             }
                         }
                     } else {
+                        if should_defer_windows_vd_ensure_while_locked(
+                            st.should_defer_windows_vd_on_lock(),
+                            screen_locked,
+                        ) {
+                            st.set_deferred_virtual_display(
+                                &sid,
+                                DeferredVirtualDisplaySpec {
+                                    width,
+                                    height,
+                                    scale_factor,
+                                    preset,
+                                    clarity,
+                                },
+                            );
+                            return VdOutcome::DeferredLocked;
+                        }
                         st.window_restore.observe_physical_windows(&pre_displays);
                     }
                     if *vd_stop_rx.borrow() || st.is_shutting_down() {
                         return VdOutcome::NoChange;
                     }
-                    let vd = st.virtual_display.ensure_for_session_with_clarity(
+                    let vd = st.virtual_display.ensure_for_session_with_clarity_result(
                         &sid,
                         preset,
                         clarity,
@@ -5047,14 +5600,15 @@ async fn execute_display_task(
                         scale_factor,
                     );
                     if *vd_stop_rx.borrow() || st.is_shutting_down() {
-                        if vd.is_some() {
+                        if vd.is_ok() {
                             st.virtual_display.remove_for_session(&sid);
                         }
                         return VdOutcome::NoChange;
                     }
                     let displays = st.refresh_displays_blocking();
                     match vd {
-                        Some(chosen) => {
+                        Ok(chosen) => {
+                            st.clear_deferred_virtual_display(&sid);
                             let emit_snug_toast =
                                 is_snug_display(&chosen) && prev_active_id != chosen.id;
                             VdOutcome::Selected {
@@ -5063,7 +5617,7 @@ async fn execute_display_task(
                                 emit_snug_toast,
                             }
                         }
-                        None => VdOutcome::Unavailable,
+                        Err(err) => VdOutcome::Failed(err),
                     }
                 }
                 VirtualDisplayAction::Resize => {
@@ -5123,10 +5677,27 @@ async fn execute_display_task(
                             }
                         }
                     }
+                    if should_defer_windows_vd_ensure_while_locked(
+                        st.should_defer_windows_vd_on_lock(),
+                        screen_locked,
+                    ) && !st.virtual_display.has_session(&sid)
+                    {
+                        st.set_deferred_virtual_display(
+                            &sid,
+                            DeferredVirtualDisplaySpec {
+                                width,
+                                height,
+                                scale_factor,
+                                preset,
+                                clarity,
+                            },
+                        );
+                        return VdOutcome::NoChange;
+                    }
                     if *vd_stop_rx.borrow() || st.is_shutting_down() {
                         return VdOutcome::NoChange;
                     }
-                    let vd = st.virtual_display.resize_for_session_with_clarity(
+                    let vd = st.virtual_display.resize_for_session_with_clarity_result(
                         &sid,
                         preset,
                         clarity,
@@ -5135,14 +5706,14 @@ async fn execute_display_task(
                         scale_factor,
                     );
                     if *vd_stop_rx.borrow() || st.is_shutting_down() {
-                        if vd.is_some() {
+                        if vd.is_ok() {
                             st.virtual_display.remove_for_session(&sid);
                         }
                         return VdOutcome::NoChange;
                     }
                     let displays = st.refresh_displays_blocking();
                     match vd {
-                        Some(chosen) => {
+                        Ok(chosen) => {
                             if is_snug_display(&chosen) && prev_active_id == chosen.id {
                                 VdOutcome::NoChange
                             } else {
@@ -5153,7 +5724,7 @@ async fn execute_display_task(
                                 }
                             }
                         }
-                        None => VdOutcome::Unavailable,
+                        Err(err) => VdOutcome::Failed(err),
                     }
                 }
                 VirtualDisplayAction::Remove => {
@@ -5163,7 +5734,11 @@ async fn execute_display_task(
                 }
             }})
             .await
-            .unwrap_or(VdOutcome::Unavailable);
+            .unwrap_or_else(|_| {
+                VdOutcome::Failed(VirtualDisplayError::BackendUnavailable {
+                    detail: "virtual display worker task panicked".to_string(),
+                })
+            });
 
             if *session_stop_rx.borrow() || state.is_shutting_down() {
                 if matches!(outcome, VdOutcome::Selected { .. }) {
@@ -5177,6 +5752,7 @@ async fn execute_display_task(
                 return;
             }
 
+            let mut deferred_race_cleanup = false;
             let (commit_epoch, next_active, displays, snug_disp_name) = {
                 let _commit_guard = video_state
                     .display_commit_lock
@@ -5189,11 +5765,44 @@ async fn execute_display_task(
                             .fetch_add(1, Ordering::AcqRel);
                         return;
                     }
-                    VdOutcome::Unavailable => {
+                    VdOutcome::DeferredLocked => {
                         video_state
                             .display_reconcile_epoch
                             .fetch_add(1, Ordering::AcqRel);
+                        state.diag_log.log_event(
+                            "virtual_display_deferred_locked",
+                            &format!("sid={session_id} action={action:?}"),
+                        );
+                        let (level, code, text) = format_virtual_display_error_notice(
+                            &VirtualDisplayError::ScreenLocked,
+                            cfg!(target_os = "macos"),
+                            cfg!(windows),
+                            is_snug_installed(),
+                        );
+                        send_control_msg(
+                            out_tx,
+                            &DirectControlMsg::Notice {
+                                level,
+                                code: code.to_string(),
+                                text,
+                            },
+                        );
+                        return;
+                    }
+                    VdOutcome::Failed(err) => {
+                        video_state
+                            .display_reconcile_epoch
+                            .fetch_add(1, Ordering::AcqRel);
+                        state.diag_log.log_event(
+                            "virtual_display_error",
+                            &format!(
+                                "sid={session_id} action={action:?} stage={} win32_error={:?}",
+                                err.stage(),
+                                err.win32_error()
+                            ),
+                        );
                         if matches!(action, VirtualDisplayAction::Ensure) {
+                            state.clear_deferred_virtual_display(session_id);
                             video_state
                                 .wants_virtual_display
                                 .store(false, Ordering::Release);
@@ -5203,25 +5812,17 @@ async fn execute_display_task(
                                 st_sync.sync_snug_observation()
                             }));
                         }
-                        let text = if cfg!(target_os = "macos") {
-                            if is_snug_installed() {
-                                "Snug 已运行但未检测到启用的虚拟屏，请在 Mac 菜单栏 Snug 图标中开启手机屏或平板屏"
-                                    .to_string()
-                            } else {
-                                "未检测到开源 Snug 虚拟屏应用，请先在 Mac 安装并运行 Snug.app（github.com/zephyr4123/snug）"
-                                    .to_string()
-                            }
-                        } else if cfg!(windows) {
-                            "被控电脑尚未安装虚拟屏驱动（Parsec VDD / Virtual-Display-Driver），已自动回退至实体屏幕。可在被控电脑端首页打开「虚拟屏配置引导」完成安装。"
-                                .to_string()
-                        } else {
-                            "当前被控主机未启用虚拟显示器，已自动回退至实体屏幕。".to_string()
-                        };
+                        let (level, code, text) = format_virtual_display_error_notice(
+                            &err,
+                            cfg!(target_os = "macos"),
+                            cfg!(windows),
+                            is_snug_installed(),
+                        );
                         send_control_msg(
                             out_tx,
                             &DirectControlMsg::Notice {
-                                level: NoticeLevel::Warn,
-                                code: "virtual_display_unavailable".to_string(),
+                                level,
+                                code: code.to_string(),
                                 text,
                             },
                         );
@@ -5257,46 +5858,86 @@ async fn execute_display_task(
                             video_state
                                 .display_reconcile_epoch
                                 .fetch_add(1, Ordering::AcqRel);
-                            return;
-                        }
-                        if matches!(action, VirtualDisplayAction::Ensure) {
-                            video_state
-                                .user_selected_display
-                                .store(false, Ordering::Release);
-                        }
-                        if is_snug_display(&display) {
-                            video_state.snug_switched.store(true, Ordering::Release);
-                        }
-                        let name = if emit_snug_toast {
-                            Some(display.name)
+                            deferred_race_cleanup = true;
+                            (String::new(), Vec::new(), None)
                         } else {
-                            None
-                        };
-                        (display.id, displays, name)
+                            if matches!(action, VirtualDisplayAction::Ensure) {
+                                video_state
+                                    .user_selected_display
+                                    .store(false, Ordering::Release);
+                            }
+                            if is_snug_display(&display) {
+                                video_state.snug_switched.store(true, Ordering::Release);
+                            }
+                            let name = if emit_snug_toast {
+                                Some(display.name)
+                            } else {
+                                None
+                            };
+                            (display.id, displays, name)
+                        }
                     }
                 };
-
-                let next_is_virtual = displays.iter().any(|d| {
-                    d.id == next_active && (d.is_virtual == Some(true) || is_snug_display(d))
-                });
-                video_state
-                    .active_is_virtual
-                    .store(next_is_virtual, Ordering::Release);
-                *video_state
-                    .active_display_id
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = next_active.clone();
-                *video_state
-                    .last_announced_displays
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = displays.clone();
-                let next_epoch = video_state
-                    .display_reconcile_epoch
-                    .fetch_add(1, Ordering::AcqRel)
-                    + 1;
-                state.set_session_active_display(session_id, next_active.clone());
-                (next_epoch, next_active, displays, snug_disp_name)
+                if deferred_race_cleanup {
+                    (0, next_active, displays, snug_disp_name)
+                } else {
+                    let next_is_virtual = displays.iter().any(|d| {
+                        d.id == next_active && (d.is_virtual == Some(true) || is_snug_display(d))
+                    });
+                    video_state
+                        .active_is_virtual
+                        .store(next_is_virtual, Ordering::Release);
+                    *video_state
+                        .active_display_id
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = next_active.clone();
+                    *video_state
+                        .last_announced_displays
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = displays.clone();
+                    let next_epoch = video_state
+                        .display_reconcile_epoch
+                        .fetch_add(1, Ordering::AcqRel)
+                        + 1;
+                    state.set_session_active_display(session_id, next_active.clone());
+                    (next_epoch, next_active, displays, snug_disp_name)
+                }
             };
+            if deferred_race_cleanup {
+                // Screen locked mid-creation: immediately tear down the newly allocated slot so
+                // it cannot leak, record the deferred request, and notify the client gently.
+                let st_rm = state.clone();
+                let sid_rm = session_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_rm.virtual_display.remove_for_session(&sid_rm);
+                })
+                .await;
+                state.set_deferred_virtual_display(
+                    session_id,
+                    DeferredVirtualDisplaySpec {
+                        width,
+                        height,
+                        scale_factor,
+                        preset,
+                        clarity,
+                    },
+                );
+                let (level, code, text) = format_virtual_display_error_notice(
+                    &VirtualDisplayError::ScreenLocked,
+                    cfg!(target_os = "macos"),
+                    cfg!(windows),
+                    is_snug_installed(),
+                );
+                send_control_msg(
+                    out_tx,
+                    &DirectControlMsg::Notice {
+                        level,
+                        code: code.to_string(),
+                        text,
+                    },
+                );
+                return;
+            }
             let st_sync = state.clone();
             let _ = tokio::task::spawn_blocking(move || st_sync.sync_snug_observation()).await;
             {
@@ -7072,6 +7713,7 @@ fn handle_session_control(
             let disp_tx = display_tx.clone();
             control_tasks.spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
+                    let started = Instant::now();
                     let allow_unlock = st
                         .config
                         .read()
@@ -7087,6 +7729,23 @@ fn handle_session_control(
                     st.remote_input.note_remote_input();
                     let status = st.screen_lock.detect_status(allow_unlock);
                     let remaining = st.screen_lock.remaining_attempts(&peer_ip);
+                    let duration_ms = started.elapsed().as_millis();
+                    let unlocked_ok = matches!(
+                        result,
+                        DirectControlMsg::UnlockOsResult { ok: true, .. }
+                    );
+                    st.diag_log.log_event(
+                        "unlock_attempt",
+                        &format!(
+                            "sid={} ok={} locked_after={} can_unlock={} requires_service={:?} duration_ms={}",
+                            vs.session_id,
+                            unlocked_ok,
+                            status.locked,
+                            status.can_unlock,
+                            status.requires_service,
+                            duration_ms
+                        ),
+                    );
                     vs.screen_locked.store(status.locked, Ordering::Release);
                     let should_reconcile = !status.locked
                         && vs.can_control
@@ -7610,6 +8269,7 @@ struct DisplayPollSessionCtx<'a> {
     state: &'a Arc<SharedHostState>,
     video_state: &'a Arc<SessionVideoState>,
     ctrl_tx: &'a mpsc::UnboundedSender<CtrlOutboundItem>,
+    display_tx: Option<&'a mpsc::UnboundedSender<DisplayTask>>,
     term_state: &'a SessionTerminalState,
     file_state: &'a Arc<Mutex<SessionFileState>>,
     active_downloads: &'a Arc<Mutex<HashMap<String, DownloadFlowState>>>,
@@ -7627,6 +8287,7 @@ async fn run_display_poll_tick(
         .load(Ordering::Acquire);
     let st_for_refresh = ctx.state.clone();
     let Ok((fresh_displays, virtual_status, lock_status)) = tokio::task::spawn_blocking(move || {
+        st_for_refresh.refresh_win32_uipi_fallback_token_if_due();
         let fresh = st_for_refresh.refresh_displays_blocking();
         let vd_status = st_for_refresh.virtual_display_status();
         let has_virtual = !vd_status.displays.is_empty()
@@ -7671,6 +8332,17 @@ async fn run_display_poll_tick(
     tracker.last_can_unlock = lock_status.can_unlock;
     tracker.last_requires_service = lock_status.requires_service;
     if prev_locked != locked_now || policy_changed {
+        ctx.state.diag_log.log_event(
+            "screen_lock_transition",
+            &format!(
+                "sid={} prev_locked={} locked={} can_unlock={} requires_service={:?}",
+                ctx.video_state.session_id,
+                prev_locked,
+                locked_now,
+                lock_status.can_unlock,
+                lock_status.requires_service
+            ),
+        );
         send_control_msg(
             ctx.ctrl_tx,
             &DirectControlMsg::ScreenLockState {
@@ -7684,6 +8356,15 @@ async fn run_display_poll_tick(
                 ),
             },
         );
+    }
+    if just_unlocked
+        && ctx.video_state.can_control
+        && ctx.video_state.wants_virtual_display.load(Ordering::Acquire)
+        && !ctx.video_state.user_selected_display.load(Ordering::Acquire)
+    {
+        if let Some(disp_tx) = ctx.display_tx {
+            let _ = disp_tx.send(DisplayTask::ReconcileViewport);
+        }
     }
 
     if ctx.can_poll_auth_dialog {
@@ -8002,6 +8683,7 @@ async fn run_video_loop(
     term_state: SessionTerminalState,
     file_state: Arc<Mutex<SessionFileState>>,
     active_downloads: Arc<Mutex<HashMap<String, DownloadFlowState>>>,
+    display_tx: mpsc::UnboundedSender<DisplayTask>,
 ) {
     const DISPLAY_POLL_INTERVAL: Duration = Duration::from_millis(500);
     const SECURE_DESKTOP_ERR_THRESHOLD: u32 = 16;
@@ -8143,6 +8825,7 @@ async fn run_video_loop(
     let video_state_poll = video_state.clone();
     let state_poll = state.clone();
     let ctrl_tx_poll = ctrl_tx.clone();
+    let display_tx_poll = display_tx.clone();
     let video_tx_poll = video_tx.clone();
     let mut stop_rx_poll = stop_rx.clone();
     let mut loop_stop_rx_poll = loop_stop_rx.clone();
@@ -8191,6 +8874,7 @@ async fn run_video_loop(
             state: &state_poll,
             video_state: &video_state_poll,
             ctrl_tx: &ctrl_tx_poll,
+            display_tx: Some(&display_tx_poll),
             term_state: &term_state_poll,
             file_state: &file_state_poll,
             active_downloads: &active_downloads_poll,
@@ -11063,6 +11747,9 @@ mod tests {
             ..Default::default()
         };
         let state = start_host_server(cfg).expect("start host server");
+        state
+            .defer_windows_vd_on_lock_override
+            .store(true, Ordering::Release);
         state.screen_lock.set_simulated_locked(true);
         state.capture.upsert_virtual_display(DisplayInfo {
             id: "cg-10".to_string(),
@@ -11221,6 +11908,7 @@ mod tests {
             state: &state,
             video_state: &video_state,
             ctrl_tx: &ctrl_tx,
+            display_tx: None,
             term_state: &term_state,
             file_state: &file_state,
             active_downloads: &active_downloads,
@@ -11341,6 +12029,7 @@ mod tests {
             state: &state,
             video_state: &video_state,
             ctrl_tx: &ctrl_tx,
+            display_tx: None,
             term_state: &term_state,
             file_state: &file_state,
             active_downloads: &active_downloads,
@@ -11502,6 +12191,7 @@ mod tests {
             state: &state,
             video_state: &video_state,
             ctrl_tx: &ctrl_tx,
+            display_tx: None,
             term_state: &term_state,
             file_state: &file_state,
             active_downloads: &active_downloads,
@@ -12295,5 +12985,265 @@ mod tests {
         let fhd_pixels = 1920u64 * 1080u64;
         assert_eq!(effective_tiled_fps_cap(Platform::Windows, fhd_pixels, 120), 120);
         assert_eq!(effective_tiled_max_strips(Platform::Windows, fhd_pixels), None);
+    }
+
+    #[test]
+    fn format_virtual_display_error_notice_only_claims_not_installed_for_driver_not_installed() {
+        let (lvl_missing, code_missing, text_missing) = format_virtual_display_error_notice(
+            &VirtualDisplayError::DriverNotInstalled,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(lvl_missing, NoticeLevel::Warn);
+        assert_eq!(code_missing, "virtual_display_unavailable");
+        assert!(text_missing.contains("尚未安装虚拟屏驱动"));
+
+        let (lvl_locked, code_locked, text_locked) = format_virtual_display_error_notice(
+            &VirtualDisplayError::ScreenLocked,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(lvl_locked, NoticeLevel::Info);
+        assert_eq!(code_locked, "virtual_display_deferred_locked");
+        assert_eq!(text_locked, "请先解锁电脑，解锁后将自动切换至虚拟屏");
+        assert!(!text_locked.contains("未安装"));
+
+        for err in [
+            VirtualDisplayError::DriverHandleStale {
+                win32_error: Some(5),
+            },
+            VirtualDisplayError::ActivationTimeout {
+                driver: VirtualDisplayDriver::Vdd,
+            },
+            VirtualDisplayError::ActivationTimeout {
+                driver: VirtualDisplayDriver::MttVdd,
+            },
+            VirtualDisplayError::PipePermissionOrBusy {
+                win32_error: Some(231),
+            },
+            VirtualDisplayError::MaxDisplaysReached,
+            VirtualDisplayError::ResizeFailed {
+                win32_error: Some(87),
+            },
+            VirtualDisplayError::BackendUnavailable {
+                detail: "test".to_string(),
+            },
+        ] {
+            let (_lvl, code, text) = format_virtual_display_error_notice(&err, false, true, false);
+            assert_ne!(
+                code, "virtual_display_unavailable",
+                "non-missing error {err:?} must not map to virtual_display_unavailable"
+            );
+            assert!(
+                !text.contains("尚未安装"),
+                "non-missing error {err:?} must not claim driver is not installed: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_virtual_display_ensure_defers_without_slot_leak_and_auto_creates_on_unlock() {
+        let cfg = HostServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            identity: IdentityKeypair::generate(),
+            device_name: "win-lock-defer-test".to_string(),
+            allow_incoming: true,
+            lan_discovery: false,
+            accept_password: true,
+            accept_approve: false,
+            default_permissions: Permissions::default(),
+            quality: QualitySettings::default(),
+            share_audio: false,
+            clipboard_sync: false,
+            temp_password_policy: TempPasswordPolicy::Never,
+            auto_accept: false,
+            fake_vdd: true,
+            fake_windows: true,
+            fake_capture: true,
+            fake_input_log: None,
+            download_dir: std::env::temp_dir(),
+            sandbox_files: true,
+            snug_state_path: None,
+            fake_snug_companion: false,
+            privacy_curtain: false,
+            privacy_curtain_policy: None,
+            resume_window: Duration::from_secs(60),
+            drop_auto_lock_grace: Duration::from_secs(0),
+            auto_lock_on_disconnect: AutoLockPolicy::Never,
+            allow_remote_unlock: true,
+            relay_url: None,
+            relay_token: None,
+            diag_log_path: None,
+        };
+        let state = start_host_server(cfg).expect("start host server");
+        state
+            .defer_windows_vd_on_lock_override
+            .store(true, Ordering::Release);
+        state.screen_lock.set_simulated_locked(true);
+        let initial_displays = state.refresh_displays_blocking();
+        let video_state = Arc::new(SessionVideoState {
+            session_id: "sess-win-lock-vd".to_string(),
+            peer_ip: "127.0.0.1".to_string(),
+            client_platform: Platform::Ios,
+            session_mode: SessionMode::Control,
+            permissions: Permissions::default(),
+            active_display_id: RwLock::new("synthetic-0".to_string()),
+            active_is_virtual: AtomicBool::new(false),
+            last_announced_displays: Mutex::new(initial_displays),
+            user_selected_display: AtomicBool::new(false),
+            wants_virtual_display: AtomicBool::new(false),
+            snug_switched: AtomicBool::new(false),
+            last_snug_companion: AtomicBool::new(false),
+            session_started_at: Instant::now(),
+            controller_viewport: Mutex::new(Some(ClientViewport {
+                width: 393,
+                height: 852,
+                scale_factor: 3.0,
+            })),
+            user_overrode_quality: AtomicBool::new(false),
+            can_control: true,
+            can_terminal: true,
+            quality: RwLock::new(state.config.read().unwrap().quality.clone()),
+            tiled_codec: AtomicBool::new(false),
+            h264_codec: AtomicBool::new(false),
+            max_inflight: AtomicU32::new(MAX_INFLIGHT_VIDEO_FRAMES as u32),
+            lossless_settle: AtomicBool::new(false),
+            cursor_shape_enabled: AtomicBool::new(false),
+            text_focus_enabled: AtomicBool::new(false),
+            text_focus_gen: AtomicU64::new(0),
+            text_focus_pointer: Mutex::new(TextFocusPointerState::default()),
+            user_wants_audio: AtomicBool::new(false),
+            audio_enabled: AtomicBool::new(false),
+            sent_frame_seq: AtomicU32::new(0),
+            acked_frame_seq: AtomicU32::new(0),
+            inflight_motion: AtomicU32::new(0),
+            last_frame_pixels: AtomicU64::new(0),
+            output_scale_permille: AtomicU16::new(1000),
+            force_refresh: AtomicBool::new(false),
+            display_reconcile_epoch: AtomicU64::new(0),
+            display_commit_lock: Arc::new(Mutex::new(())),
+            screen_locked: AtomicBool::new(true),
+            last_capture_err_ms: AtomicU64::new(0),
+            last_input_wake_ms: AtomicU64::new(0),
+            capture_shot_inflight: Arc::new(AtomicUsize::new(0)),
+            wake_notify: Notify::new(),
+            auth_dialog_wake: Notify::new(),
+            abr: Mutex::new(AbrController::new()),
+        });
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (display_tx, mut display_rx) = mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let drain_msgs =
+            |rx: &mut mpsc::UnboundedReceiver<CtrlOutboundItem>| -> Vec<DirectControlMsg> {
+                let mut out = Vec::new();
+                while let Ok(item) = rx.try_recv() {
+                    if let CtrlOutboundItem::Frame {
+                        channel: CHAN_CONTROL,
+                        payload,
+                    } = item
+                    {
+                        out.push(decode_json_slice(&payload).expect("decode DirectControlMsg"));
+                    }
+                }
+                out
+            };
+
+        // 1. Request virtual display while host is locked -> defers cleanly, zero slot leaks, gentle Notice.
+        execute_display_task(
+            "sess-win-lock-vd",
+            DisplayTask::VirtualDisplay {
+                action: VirtualDisplayAction::Ensure,
+                width: Some(1080),
+                height: Some(1900),
+                scale_factor: Some(2.0),
+                preset: Some(VirtualDisplayPreset::Phone),
+                clarity: None,
+            },
+            &video_state,
+            &ctrl_tx,
+            &state,
+            &stop_rx,
+        )
+        .await;
+
+        assert!(video_state.wants_virtual_display.load(Ordering::Acquire));
+        assert!(
+            state.virtual_display.list_virtual_displays().is_empty(),
+            "locked Ensure must not allocate/leak any virtual display slot"
+        );
+        assert_eq!(*video_state.active_display_id.read().unwrap(), "synthetic-0");
+        let msgs_locked = drain_msgs(&mut ctrl_rx);
+        assert!(
+            msgs_locked.iter().any(|m| matches!(
+                m,
+                DirectControlMsg::Notice {
+                    level: NoticeLevel::Info,
+                    code,
+                    text,
+                } if code == "virtual_display_deferred_locked"
+                    && text == "请先解锁电脑，解锁后将自动切换至虚拟屏"
+            )),
+            "expected gentle deferred-locked Notice, got {msgs_locked:?}"
+        );
+
+        // 2. Host unlocks locally -> display poll tick triggers ReconcileViewport, which auto-creates & switches!
+        let file_state = Arc::new(Mutex::new(SessionFileState::new()));
+        let (term_tx, _term_rx) = mpsc::channel(8);
+        let term_state = SessionTerminalState::new(term_tx, SessionMode::Control);
+        let active_downloads = Arc::new(Mutex::new(HashMap::new()));
+        let mut tracker = DisplayPollLoopTracker {
+            prev_poll_locked: true,
+            unlocked_attach_until: None,
+            last_can_unlock: true,
+            last_requires_service: None,
+            last_virtual_ids: Vec::new(),
+            auth_dialog_tracker: Arc::new(Mutex::new(SessionAuthDialogTracker::default())),
+        };
+        let poll_ctx = DisplayPollSessionCtx {
+            state: &state,
+            video_state: &video_state,
+            ctrl_tx: &ctrl_tx,
+            display_tx: Some(&display_tx),
+            term_state: &term_state,
+            file_state: &file_state,
+            active_downloads: &active_downloads,
+            can_poll_auth_dialog: false,
+            defer_virtual_on_lock: true,
+        };
+        state.screen_lock.set_simulated_locked(false);
+        run_display_poll_tick(&poll_ctx, &mut tracker).await;
+
+        let queued_task = display_rx
+            .try_recv()
+            .expect("unlock poll tick should enqueue ReconcileViewport");
+        assert!(matches!(queued_task, DisplayTask::ReconcileViewport));
+
+        execute_display_task(
+            "sess-win-lock-vd",
+            queued_task,
+            &video_state,
+            &ctrl_tx,
+            &state,
+            &stop_rx,
+        )
+        .await;
+
+        assert_eq!(state.virtual_display.list_virtual_displays().len(), 1);
+        assert!(video_state.active_is_virtual.load(Ordering::Acquire));
+        let active_after = video_state.active_display_id.read().unwrap().clone();
+        assert_ne!(active_after, "synthetic-0");
+        let msgs_after = drain_msgs(&mut ctrl_rx);
+        assert!(
+            msgs_after.iter().any(|m| matches!(
+                m,
+                DirectControlMsg::DisplayChanged { active_display_id, .. } if active_display_id == &active_after
+            )),
+            "expected DisplayChanged to virtual display after unlock, got {msgs_after:?}"
+        );
+
+        state.shutdown();
     }
 }

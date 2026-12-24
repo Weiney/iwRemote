@@ -2,14 +2,17 @@ use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, Once, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iwr_protocol::{Platform, SpecialAction};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, POINT,
-    WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
+    ERROR_MORE_DATA, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    POINT, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
@@ -23,7 +26,8 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     DESKTOP_WRITEOBJECTS, HDESK, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, ResetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, ResetEvent, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::HiDpi::{
@@ -39,13 +43,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SetProcessDPIAware, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    SetProcessDPIAware, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
 };
 
 use crate::keymap::{
     build_win32_text_strokes_with, dom_code_to_win32, encode_ascii_vk_chord, special_action_chord,
     AsciiVkChord, Win32CharEncoding, Win32KeyStroke, WIN32_CAPS_LOCK_SCAN, WIN32_SHIFT_LEFT_SCAN,
+};
+use crate::win32_routing::{
+    classify_send_input_result, classify_worker_error_response, route_win32_input_with,
+    BoundedInputQueue, CoalesceTag, InputDeliveryResult, SendInputOutcome, Win32InputDiagEvent,
+    WorkerForwardOutcome, DEFAULT_WIN32_INPUT_QUEUE_CAP,
 };
 use crate::{
     clamp_point_to_bounds, normalize_win32_axis, point_inside_bounds, win32_pen::Win32PenInjector,
@@ -140,6 +150,9 @@ pub fn sync_thread_input_desktop() -> bool {
 }
 
 static SESSION_LOCKED_HINT: AtomicBool = AtomicBool::new(false);
+static UIPI_FALLBACK_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+type InputDiagCallback = Arc<dyn Fn(Win32InputDiagEvent) + Send + Sync>;
+static INPUT_DIAG_CALLBACK: RwLock<Option<InputDiagCallback>> = RwLock::new(None);
 
 pub fn set_session_locked_hint(locked: bool) {
     SESSION_LOCKED_HINT.store(locked, Ordering::Release);
@@ -147,6 +160,118 @@ pub fn set_session_locked_hint(locked: bool) {
 
 pub fn is_session_locked_hint() -> bool {
     SESSION_LOCKED_HINT.load(Ordering::Acquire)
+}
+
+pub fn set_uipi_fallback_token(token: Option<String>) {
+    let mut guard = UIPI_FALLBACK_TOKEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(mut old) = guard.take() {
+        // SAFETY: Overwriting UTF-8 bytes with ASCII NUL preserves valid UTF-8 before clearing.
+        unsafe {
+            old.as_bytes_mut().fill(0);
+        }
+        old.clear();
+    }
+    *guard = token;
+}
+
+fn current_uipi_fallback_token() -> Option<String> {
+    UIPI_FALLBACK_TOKEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn set_input_diag_callback(cb: Option<Arc<dyn Fn(Win32InputDiagEvent) + Send + Sync>>) {
+    *INPUT_DIAG_CALLBACK
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = cb;
+}
+
+fn emit_input_diag(event: Win32InputDiagEvent) {
+    let cb = INPUT_DIAG_CALLBACK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(f) = cb {
+        f(event);
+    }
+}
+
+fn is_current_process_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elev: TOKEN_ELEVATION = zeroed();
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    })
+}
+
+fn is_foreground_window_uipi_protected() -> bool {
+    if is_current_process_elevated() {
+        return false;
+    }
+    static LAST_PROBE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    {
+        let guard = LAST_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, val)) = *guard {
+            if at.elapsed() < Duration::from_millis(80) {
+                return val;
+            }
+        }
+    }
+    let protected = unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            false
+        } else {
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == GetCurrentProcessId() {
+                false
+            } else {
+                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if hproc.is_null() {
+                    GetLastError() == ERROR_ACCESS_DENIED
+                } else {
+                    let mut htok: HANDLE = null_mut();
+                    let tok_ok = OpenProcessToken(hproc, TOKEN_QUERY, &mut htok);
+                    let tok_err = GetLastError();
+                    let _ = CloseHandle(hproc);
+                    if tok_ok == 0 || htok.is_null() {
+                        tok_err == ERROR_ACCESS_DENIED
+                    } else {
+                        let mut elev: TOKEN_ELEVATION = zeroed();
+                        let mut ret_len: u32 = 0;
+                        let info_ok = GetTokenInformation(
+                            htok,
+                            TokenElevation,
+                            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+                            size_of::<TOKEN_ELEVATION>() as u32,
+                            &mut ret_len,
+                        );
+                        let _ = CloseHandle(htok);
+                        info_ok != 0 && elev.TokenIsElevated != 0
+                    }
+                }
+            }
+        }
+    };
+    *LAST_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), protected));
+    protected
 }
 
 pub fn ensure_caps_lock_off() {
@@ -158,43 +283,145 @@ pub fn ensure_caps_lock_off() {
     }
     let down = make_vk_scancode_input(VK_CAPITAL, WIN32_CAPS_LOCK_SCAN, true);
     let up = make_vk_scancode_input(VK_CAPITAL, WIN32_CAPS_LOCK_SCAN, false);
-    send_inputs(&[down, up]);
+    let _ = send_inputs_checked(&[down, up], false);
     std::thread::sleep(Duration::from_millis(30));
 }
 
-pub struct Win32InputBackend {
+enum DedicatedInputCmd {
+    MoveAbs {
+        x: i32,
+        y: i32,
+        virtual_bounds: DisplayBounds,
+    },
+    MoveRel {
+        dx: i32,
+        dy: i32,
+    },
+    MoveRelClamped {
+        dx: i32,
+        dy: i32,
+        clamp_bounds: Option<DisplayBounds>,
+        virtual_bounds: DisplayBounds,
+    },
+    MouseButton {
+        button: u8,
+        down: bool,
+    },
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        code: String,
+        down: bool,
+    },
+    TypeText {
+        text: String,
+    },
+    Pen {
+        sample: PenSample,
+        display: DisplayBounds,
+        virtual_bounds: DisplayBounds,
+    },
+    Special {
+        action: SpecialAction,
+    },
+    ResetCapsLock,
+    EnsureCapsLockOff,
+    ResetState,
+    Shutdown,
+}
+
+struct DedicatedInputQueue {
+    state: Mutex<(BoundedInputQueue<DedicatedInputCmd>, bool)>,
+    cv: Condvar,
+}
+
+impl DedicatedInputQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((
+                BoundedInputQueue::new(DEFAULT_WIN32_INPUT_QUEUE_CAP),
+                false,
+            )),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, tag: CoalesceTag, cmd: DedicatedInputCmd) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 {
+            return;
+        }
+        guard.0.push(tag, cmd);
+        self.cv.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        guard.0.push(CoalesceTag::None, DedicatedInputCmd::Shutdown);
+        self.cv.notify_all();
+    }
+}
+
+struct Win32InputCore {
     worker_fallback: bool,
     caps_lock_toggled: AtomicBool,
     pen: Win32PenInjector,
 }
 
-impl Default for Win32InputBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Win32InputBackend {
-    pub fn new() -> Self {
+impl Win32InputCore {
+    fn new(worker_fallback: bool) -> Self {
         ensure_per_monitor_dpi_aware();
         Self {
-            worker_fallback: true,
+            worker_fallback,
             caps_lock_toggled: AtomicBool::new(false),
             pen: Win32PenInjector::new(),
         }
     }
 
-    pub fn new_without_worker_fallback() -> Self {
-        ensure_per_monitor_dpi_aware();
-        Self {
-            worker_fallback: false,
-            caps_lock_toggled: AtomicBool::new(false),
-            pen: Win32PenInjector::new(),
+    fn deliver_inputs(
+        &self,
+        worker_payload: serde_json::Value,
+        coalesce_move: bool,
+        local_inputs: &[INPUT],
+    ) {
+        if local_inputs.is_empty() {
+            return;
         }
-    }
-
-    fn should_prefer_worker(&self) -> bool {
-        self.worker_fallback && (is_session_locked_hint() || !sync_thread_input_desktop())
+        let mut token = if self.worker_fallback {
+            current_uipi_fallback_token()
+        } else {
+            None
+        };
+        let has_token = token.is_some();
+        let fg_uipi = self.worker_fallback && is_foreground_window_uipi_protected();
+        let res = route_win32_input_with(
+            self.worker_fallback,
+            is_session_locked_hint(),
+            has_token,
+            fg_uipi,
+            sync_thread_input_desktop,
+            || set_session_locked_hint(false),
+            || try_forward_input_to_worker(worker_payload.clone(), coalesce_move, None),
+            || {
+                try_forward_input_to_worker(
+                    worker_payload.clone(),
+                    coalesce_move,
+                    token.as_deref(),
+                )
+            },
+            || send_inputs_checked(local_inputs, fg_uipi),
+        );
+        if let Some(ref mut tok) = token {
+            // SAFETY: Overwriting UTF-8 bytes with ASCII NUL preserves valid UTF-8 before clearing.
+            unsafe {
+                tok.as_bytes_mut().fill(0);
+            }
+            tok.clear();
+        }
+        report_delivery_result(res);
     }
 
     fn restore_caps_lock_if_toggled(&self) {
@@ -206,8 +433,11 @@ impl Win32InputBackend {
         if !is_on {
             return;
         }
-        if self.should_prefer_worker() {
-            let down_ok = try_forward_input_to_worker(
+        if let (Some(down_in), Some(up_in)) = (
+            make_scancode_input("CapsLock", true),
+            make_scancode_input("CapsLock", false),
+        ) {
+            self.deliver_inputs(
                 serde_json::json!({
                     "op": "input",
                     "kind": "key",
@@ -215,8 +445,9 @@ impl Win32InputBackend {
                     "down": true,
                 }),
                 false,
+                &[down_in],
             );
-            let up_ok = try_forward_input_to_worker(
+            self.deliver_inputs(
                 serde_json::json!({
                     "op": "input",
                     "kind": "key",
@@ -224,19 +455,403 @@ impl Win32InputBackend {
                     "down": false,
                 }),
                 false,
+                &[up_in],
             );
-            if down_ok && up_ok {
-                return;
-            }
-            if !sync_thread_input_desktop() {
+        }
+    }
+
+    fn exec_move_abs(&self, x: i32, y: i32, virtual_bounds: DisplayBounds) {
+        ensure_per_monitor_dpi_aware();
+        let os_bounds = query_virtual_screen_bounds();
+        let vb = if os_bounds.width > 0 && os_bounds.height > 0 {
+            os_bounds
+        } else {
+            virtual_bounds
+        };
+        let nx = normalize_win32_axis(x, vb.x, vb.width);
+        let ny = normalize_win32_axis(y, vb.y, vb.height);
+        let input = make_mouse_input(
+            nx,
+            ny,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        );
+        self.deliver_inputs(
+            serde_json::json!({
+                "op": "input",
+                "kind": "move_abs",
+                "x": x,
+                "y": y,
+                "screen_x": vb.x,
+                "screen_y": vb.y,
+                "width": vb.width,
+                "height": vb.height,
+            }),
+            true,
+            &[input],
+        );
+    }
+
+    fn exec_move_rel(&self, dx: i32, dy: i32) {
+        let input = make_mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE);
+        self.deliver_inputs(
+            serde_json::json!({
+                "op": "input",
+                "kind": "move_rel",
+                "dx": dx,
+                "dy": dy,
+            }),
+            true,
+            &[input],
+        );
+    }
+
+    fn exec_move_rel_clamped(
+        &self,
+        dx: i32,
+        dy: i32,
+        clamp_bounds: Option<DisplayBounds>,
+        virtual_bounds: DisplayBounds,
+    ) {
+        let Some(bounds) = clamp_bounds.filter(|b| b.width > 0 && b.height > 0) else {
+            self.exec_move_rel(dx, dy);
+            return;
+        };
+        if self.worker_fallback && is_session_locked_hint() {
+            self.exec_move_rel(dx, dy);
+            return;
+        }
+        let mut pt: POINT = unsafe { zeroed() };
+        // SAFETY: `pt` is valid stack storage for `GetCursorPos`.
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            let next_x = pt.x.saturating_add(dx);
+            let next_y = pt.y.saturating_add(dy);
+            let (cx, cy) = clamp_point_to_bounds(next_x, next_y, bounds);
+            if !point_inside_bounds(pt.x, pt.y, bounds) || (cx, cy) != (next_x, next_y) {
+                self.exec_move_abs(cx, cy, virtual_bounds);
                 return;
             }
         }
-        if let (Some(down_in), Some(up_in)) = (
-            make_scancode_input("CapsLock", true),
-            make_scancode_input("CapsLock", false),
-        ) {
-            send_inputs(&[down_in, up_in]);
+        self.exec_move_rel(dx, dy);
+    }
+
+    fn exec_mouse_button(&self, button: u8, down: bool) {
+        if let Some(input) = make_mouse_button_input(button, down) {
+            self.deliver_inputs(
+                serde_json::json!({
+                    "op": "input",
+                    "kind": "mouse_btn",
+                    "button": button,
+                    "down": down,
+                }),
+                false,
+                &[input],
+            );
+        }
+    }
+
+    fn exec_wheel(&self, dx: i32, dy: i32) {
+        let mut batch = Vec::with_capacity(2);
+        let v = dy.clamp(-MAX_WHEEL_UNITS, MAX_WHEEL_UNITS);
+        let h = dx.clamp(-MAX_WHEEL_UNITS, MAX_WHEEL_UNITS);
+        if v != 0 {
+            batch.push(make_mouse_input(0, 0, v as u32, MOUSEEVENTF_WHEEL));
+        }
+        if h != 0 {
+            batch.push(make_mouse_input(0, 0, h as u32, MOUSEEVENTF_HWHEEL));
+        }
+        self.deliver_inputs(
+            serde_json::json!({
+                "op": "input",
+                "kind": "wheel",
+                "dx": dx,
+                "dy": dy,
+            }),
+            false,
+            &batch,
+        );
+    }
+
+    fn exec_key(&self, code: &str, down: bool) {
+        if let Some(input) = make_scancode_input(code, down) {
+            if code == "CapsLock" && down {
+                let _ = self.caps_lock_toggled.fetch_nand(true, Ordering::AcqRel);
+            }
+            self.deliver_inputs(
+                serde_json::json!({
+                    "op": "input",
+                    "kind": "key",
+                    "code": code,
+                    "down": down,
+                }),
+                false,
+                &[input],
+            );
+        }
+    }
+
+    fn exec_type_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let batches = build_type_text_batches(text);
+        if batches.is_empty() {
+            return;
+        }
+        let mut token = if self.worker_fallback {
+            current_uipi_fallback_token()
+        } else {
+            None
+        };
+        let has_token = token.is_some();
+        let fg_uipi = self.worker_fallback && is_foreground_window_uipi_protected();
+        let payload = serde_json::json!({
+            "op": "input",
+            "kind": "type_text",
+            "text": text,
+        });
+        let res = route_win32_input_with(
+            self.worker_fallback,
+            is_session_locked_hint(),
+            has_token,
+            fg_uipi,
+            sync_thread_input_desktop,
+            || set_session_locked_hint(false),
+            || try_forward_input_to_worker(payload.clone(), false, None),
+            || try_forward_input_to_worker(payload.clone(), false, token.as_deref()),
+            || {
+                for batch in &batches {
+                    let out = send_inputs_checked(batch, fg_uipi);
+                    if !matches!(out, SendInputOutcome::Delivered) {
+                        return out;
+                    }
+                }
+                SendInputOutcome::Delivered
+            },
+        );
+        if let Some(ref mut tok) = token {
+            unsafe {
+                tok.as_bytes_mut().fill(0);
+            }
+            tok.clear();
+        }
+        report_delivery_result(res);
+    }
+
+    fn exec_pen_event(
+        &self,
+        sample: PenSample,
+        display: DisplayBounds,
+        virtual_bounds: DisplayBounds,
+    ) {
+        ensure_per_monitor_dpi_aware();
+        let coalesce = matches!(sample.phase, PenPhase::Hover | PenPhase::Move);
+        let payload = serde_json::json!({
+            "op": "input",
+            "event": RecordedInputOp::Pen {
+                sample,
+                display,
+                virtual_bounds,
+            },
+        });
+        let mut token = if self.worker_fallback {
+            current_uipi_fallback_token()
+        } else {
+            None
+        };
+        let has_token = token.is_some();
+        let fg_uipi = self.worker_fallback && is_foreground_window_uipi_protected();
+        let res = route_win32_input_with(
+            self.worker_fallback,
+            is_session_locked_hint(),
+            has_token,
+            fg_uipi,
+            sync_thread_input_desktop,
+            || set_session_locked_hint(false),
+            || try_forward_input_to_worker(payload.clone(), coalesce, None),
+            || try_forward_input_to_worker(payload.clone(), coalesce, token.as_deref()),
+            || {
+                let _ = sync_thread_input_desktop();
+                if self.pen.inject(sample) {
+                    return SendInputOutcome::Delivered;
+                }
+                let button = if sample.barrel { 2 } else { 0 };
+                match sample.phase {
+                    PenPhase::Hover | PenPhase::Move => {
+                        self.exec_move_abs(sample.x, sample.y, virtual_bounds);
+                    }
+                    PenPhase::Down => {
+                        self.exec_move_abs(sample.x, sample.y, virtual_bounds);
+                        self.exec_mouse_button(button, true);
+                    }
+                    PenPhase::Up | PenPhase::Cancel => {
+                        self.exec_mouse_button(button, false);
+                    }
+                }
+                SendInputOutcome::Delivered
+            },
+        );
+        if let Some(ref mut tok) = token {
+            unsafe {
+                tok.as_bytes_mut().fill(0);
+            }
+            tok.clear();
+        }
+        report_delivery_result(res);
+    }
+
+    fn exec_special(&self, action: SpecialAction) {
+        if action == SpecialAction::LockScreen {
+            // SAFETY: `LockWorkStation` takes no pointers and locks the interactive session.
+            let ok = unsafe { LockWorkStation() };
+            if ok != 0 {
+                return;
+            }
+        }
+        let payload = serde_json::json!({
+            "op": "input",
+            "kind": "special",
+            "action": action,
+        });
+        let mut token = if self.worker_fallback {
+            current_uipi_fallback_token()
+        } else {
+            None
+        };
+        let has_token = token.is_some();
+        let fg_uipi = self.worker_fallback && is_foreground_window_uipi_protected();
+        let res = route_win32_input_with(
+            self.worker_fallback,
+            is_session_locked_hint(),
+            has_token,
+            fg_uipi,
+            sync_thread_input_desktop,
+            || set_session_locked_hint(false),
+            || try_forward_input_to_worker(payload.clone(), false, None),
+            || try_forward_input_to_worker(payload.clone(), false, token.as_deref()),
+            || {
+                let chord = special_action_chord(Platform::Windows, action);
+                let mut outcome = SendInputOutcome::Delivered;
+                crate::emit_paced_special_chord(
+                    chord,
+                    |code, down| {
+                        if let Some(inp) = make_scancode_input(code, down) {
+                            let step = send_inputs_checked(&[inp], fg_uipi);
+                            if !matches!(step, SendInputOutcome::Delivered) {
+                                outcome = step;
+                            }
+                        }
+                    },
+                    std::thread::sleep,
+                );
+                outcome
+            },
+        );
+        if let Some(ref mut tok) = token {
+            unsafe {
+                tok.as_bytes_mut().fill(0);
+            }
+            tok.clear();
+        }
+        report_delivery_result(res);
+    }
+}
+
+pub struct Win32InputBackend {
+    core: Arc<Win32InputCore>,
+    dedicated_queue: Option<Arc<DedicatedInputQueue>>,
+}
+
+impl Default for Win32InputBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Win32InputBackend {
+    fn drop(&mut self) {
+        if let Some(ref q) = self.dedicated_queue {
+            q.shutdown();
+        }
+    }
+}
+
+impl Win32InputBackend {
+    pub fn new() -> Self {
+        let core = Arc::new(Win32InputCore::new(true));
+        let queue = Arc::new(DedicatedInputQueue::new());
+        let bg_core = Arc::clone(&core);
+        let bg_queue = Arc::clone(&queue);
+        let dedicated_queue = match std::thread::Builder::new()
+            .name("iwr-win32-input".to_string())
+            .spawn(move || {
+                // Dedicated windowless OS thread: never creates HWNDs or hooks so `SetThreadDesktop`
+                // never fails with `ERROR_BUSY`, and never stalls Tokio async session read loops.
+                ensure_per_monitor_dpi_aware();
+                loop {
+                    let cmd = {
+                        let mut guard = bg_queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.0.is_empty() && !guard.1 {
+                            guard = bg_queue.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        match guard.0.pop_front() {
+                            Some(c) => c,
+                            None if guard.1 => break,
+                            None => continue,
+                        }
+                    };
+                    match cmd {
+                        DedicatedInputCmd::MoveAbs {
+                            x,
+                            y,
+                            virtual_bounds,
+                        } => bg_core.exec_move_abs(x, y, virtual_bounds),
+                        DedicatedInputCmd::MoveRel { dx, dy } => bg_core.exec_move_rel(dx, dy),
+                        DedicatedInputCmd::MoveRelClamped {
+                            dx,
+                            dy,
+                            clamp_bounds,
+                            virtual_bounds,
+                        } => bg_core.exec_move_rel_clamped(dx, dy, clamp_bounds, virtual_bounds),
+                        DedicatedInputCmd::MouseButton { button, down } => {
+                            bg_core.exec_mouse_button(button, down)
+                        }
+                        DedicatedInputCmd::Wheel { dx, dy } => bg_core.exec_wheel(dx, dy),
+                        DedicatedInputCmd::Key { code, down } => bg_core.exec_key(&code, down),
+                        DedicatedInputCmd::TypeText { text } => bg_core.exec_type_text(&text),
+                        DedicatedInputCmd::Pen {
+                            sample,
+                            display,
+                            virtual_bounds,
+                        } => bg_core.exec_pen_event(sample, display, virtual_bounds),
+                        DedicatedInputCmd::Special { action } => bg_core.exec_special(action),
+                        DedicatedInputCmd::ResetCapsLock => bg_core.restore_caps_lock_if_toggled(),
+                        DedicatedInputCmd::EnsureCapsLockOff => {
+                            if !is_session_locked_hint() || sync_thread_input_desktop() {
+                                ensure_caps_lock_off();
+                            }
+                        }
+                        DedicatedInputCmd::ResetState => {
+                            bg_core.pen.reset();
+                            bg_core.restore_caps_lock_if_toggled();
+                        }
+                        DedicatedInputCmd::Shutdown => break,
+                    }
+                }
+            }) {
+            Ok(_) => Some(queue),
+            Err(_) => None,
+        };
+        Self {
+            core,
+            dedicated_queue,
+        }
+    }
+
+    pub fn new_without_worker_fallback() -> Self {
+        Self {
+            core: Arc::new(Win32InputCore::new(false)),
+            dedicated_queue: None,
         }
     }
 }
@@ -531,14 +1146,14 @@ fn send_on_persistent_pipe(
     slot: &mut Option<PersistentWorkerPipe>,
     sid: u32,
     payload: &serde_json::Value,
-) -> bool {
+) -> WorkerForwardOutcome {
     let Ok(mut bytes) = serde_json::to_vec(payload) else {
-        return false;
+        return WorkerForwardOutcome::Unavailable;
     };
     bytes.push(b'\n');
 
     let worker_pipe = format!(r"\\.\pipe\iwr-winlogon-worker-{sid}");
-    let mut succeeded = false;
+    let mut outcome = WorkerForwardOutcome::Unavailable;
     for attempt in 0..2 {
         let need_open = match slot.as_ref() {
             Some(p) => p.sid != sid || p.handle == 0,
@@ -574,12 +1189,17 @@ fn send_on_persistent_pipe(
         }
         if pipe_write_all(handle, &bytes) {
             if let Some(mut line) = read_pipe_json_line(handle) {
-                let ack = serde_json::from_slice::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-                    == Some(true);
+                let parsed = serde_json::from_slice::<serde_json::Value>(&line).ok();
                 line.fill(0);
-                succeeded = ack;
+                outcome = match parsed {
+                    Some(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
+                        WorkerForwardOutcome::Delivered
+                    }
+                    Some(v) => classify_worker_error_response(
+                        v.get("error").and_then(|e| e.as_str()),
+                    ),
+                    None => WorkerForwardOutcome::Unavailable,
+                };
                 break;
             }
         }
@@ -587,13 +1207,23 @@ fn send_on_persistent_pipe(
         *slot = None;
     }
     bytes.fill(0);
-    succeeded
+    outcome
 }
 
-fn try_forward_input_to_worker(payload: serde_json::Value, coalesce_move: bool) -> bool {
+fn try_forward_input_to_worker(
+    mut payload: serde_json::Value,
+    coalesce_move: bool,
+    uipi_control_token: Option<&str>,
+) -> WorkerForwardOutcome {
     let Some(sid) = current_wts_session_id() else {
-        return false;
+        return WorkerForwardOutcome::Unavailable;
     };
+    if let Some(tok) = uipi_control_token {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("uipiFallback".to_string(), serde_json::json!(true));
+            obj.insert("controlToken".to_string(), serde_json::json!(tok));
+        }
+    }
     if coalesce_move {
         let mut guard = match WORKER_INPUT_PIPE.try_lock() {
             Ok(g) => g,
@@ -601,15 +1231,14 @@ fn try_forward_input_to_worker(payload: serde_json::Value, coalesce_move: bool) 
             Err(TryLockError::WouldBlock) => {
                 let mut pending = PENDING_MOUSE_MOVE.lock().unwrap_or_else(|e| e.into_inner());
                 *pending = Some((sid, payload));
-                return true;
+                return WorkerForwardOutcome::Delivered;
             }
         };
         {
-            // This fresh move supersedes any earlier queued move.
             let mut pending = PENDING_MOUSE_MOVE.lock().unwrap_or_else(|e| e.into_inner());
             *pending = None;
         }
-        let mut ok = send_on_persistent_pipe(&mut guard, sid, &payload);
+        let mut out = send_on_persistent_pipe(&mut guard, sid, &payload);
         loop {
             let next = {
                 let mut pending = PENDING_MOUSE_MOVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -618,9 +1247,9 @@ fn try_forward_input_to_worker(payload: serde_json::Value, coalesce_move: bool) 
             let Some((next_sid, next_payload)) = next else {
                 break;
             };
-            ok = send_on_persistent_pipe(&mut guard, next_sid, &next_payload);
+            out = send_on_persistent_pipe(&mut guard, next_sid, &next_payload);
         }
-        return ok;
+        return out;
     }
 
     let mut guard = WORKER_INPUT_PIPE.lock().unwrap_or_else(|e| e.into_inner());
@@ -634,18 +1263,49 @@ fn try_forward_input_to_worker(payload: serde_json::Value, coalesce_move: bool) 
     send_on_persistent_pipe(&mut guard, sid, &payload)
 }
 
-fn send_inputs(inputs: &[INPUT]) {
+fn send_inputs_checked(inputs: &[INPUT], foreground_elevated_uipi_risk: bool) -> SendInputOutcome {
     if inputs.is_empty() {
-        return;
+        return SendInputOutcome::Delivered;
     }
     let _ = sync_thread_input_desktop();
+    let expected = inputs.len() as u32;
     // SAFETY: `inputs` is a contiguous slice of valid Win32 `INPUT` records.
-    unsafe {
-        let _ = SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            size_of::<INPUT>() as i32,
-        );
+    let (sent, err) = unsafe {
+        let sent = SendInput(expected, inputs.as_ptr(), size_of::<INPUT>() as i32);
+        let err = if sent < expected { GetLastError() } else { 0 };
+        (sent, err)
+    };
+    classify_send_input_result(sent, expected, err, foreground_elevated_uipi_risk)
+}
+
+fn report_delivery_result(res: InputDeliveryResult) {
+    match res {
+        InputDeliveryResult::DeliveredLocally => {}
+        InputDeliveryResult::DeliveredViaLockedWorker => {
+            emit_input_diag(Win32InputDiagEvent::WorkerFallbackUsed {
+                uipi: false,
+                ok: true,
+            });
+        }
+        InputDeliveryResult::DeliveredViaUipiFallback => {
+            emit_input_diag(Win32InputDiagEvent::WorkerFallbackUsed {
+                uipi: true,
+                ok: true,
+            });
+        }
+        InputDeliveryResult::UipiBlocked {
+            win32_error,
+            fallback_attempted,
+        } => {
+            emit_input_diag(Win32InputDiagEvent::UipiDenied {
+                win32_error,
+                fallback_attempted,
+                fallback_ok: false,
+            });
+        }
+        InputDeliveryResult::Failed { win32_error } => {
+            emit_input_diag(Win32InputDiagEvent::SendInputError { win32_error });
+        }
     }
 }
 
@@ -842,59 +1502,26 @@ fn make_mouse_button_input(button: u8, down: bool) -> Option<INPUT> {
 
 impl InputBackend for Win32InputBackend {
     fn move_abs(&self, x: i32, y: i32, virtual_bounds: DisplayBounds) {
-        ensure_per_monitor_dpi_aware();
-        let os_bounds = query_virtual_screen_bounds();
-        let vb = if os_bounds.width > 0 && os_bounds.height > 0 {
-            os_bounds
-        } else {
-            virtual_bounds
-        };
-        if self.should_prefer_worker() {
-            let forwarded = try_forward_input_to_worker(
-                serde_json::json!({
-                    "op": "input",
-                    "kind": "move_abs",
-                    "x": x,
-                    "y": y,
-                    "screen_x": vb.x,
-                    "screen_y": vb.y,
-                    "width": vb.width,
-                    "height": vb.height,
-                }),
-                true,
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(
+                CoalesceTag::MoveAbs,
+                DedicatedInputCmd::MoveAbs {
+                    x,
+                    y,
+                    virtual_bounds,
+                },
             );
-            if forwarded || !sync_thread_input_desktop() {
-                return;
-            }
+        } else {
+            self.core.exec_move_abs(x, y, virtual_bounds);
         }
-        let nx = normalize_win32_axis(x, vb.x, vb.width);
-        let ny = normalize_win32_axis(y, vb.y, vb.height);
-        let input = make_mouse_input(
-            nx,
-            ny,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        );
-        send_inputs(&[input]);
     }
 
     fn move_rel(&self, dx: i32, dy: i32) {
-        if self.should_prefer_worker() {
-            let forwarded = try_forward_input_to_worker(
-                serde_json::json!({
-                    "op": "input",
-                    "kind": "move_rel",
-                    "dx": dx,
-                    "dy": dy,
-                }),
-                true,
-            );
-            if forwarded || !sync_thread_input_desktop() {
-                return;
-            }
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(CoalesceTag::MoveRel, DedicatedInputCmd::MoveRel { dx, dy });
+        } else {
+            self.core.exec_move_rel(dx, dy);
         }
-        let input = make_mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE);
-        send_inputs(&[input]);
     }
 
     fn move_rel_clamped(
@@ -904,96 +1531,58 @@ impl InputBackend for Win32InputBackend {
         clamp_bounds: Option<DisplayBounds>,
         virtual_bounds: DisplayBounds,
     ) {
-        let Some(bounds) = clamp_bounds.filter(|b| b.width > 0 && b.height > 0) else {
-            self.move_rel(dx, dy);
-            return;
-        };
-        if self.should_prefer_worker() {
-            self.move_rel(dx, dy);
-            return;
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(
+                CoalesceTag::MoveRel,
+                DedicatedInputCmd::MoveRelClamped {
+                    dx,
+                    dy,
+                    clamp_bounds,
+                    virtual_bounds,
+                },
+            );
+        } else {
+            self.core
+                .exec_move_rel_clamped(dx, dy, clamp_bounds, virtual_bounds);
         }
-        let mut pt: POINT = unsafe { zeroed() };
-        // SAFETY: `pt` is valid stack storage for `GetCursorPos`.
-        if unsafe { GetCursorPos(&mut pt) } != 0 {
-            let next_x = pt.x.saturating_add(dx);
-            let next_y = pt.y.saturating_add(dy);
-            let (cx, cy) = clamp_point_to_bounds(next_x, next_y, bounds);
-            if !point_inside_bounds(pt.x, pt.y, bounds) || (cx, cy) != (next_x, next_y) {
-                self.move_abs(cx, cy, virtual_bounds);
-                return;
-            }
-        }
-        let input = make_mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE);
-        send_inputs(&[input]);
     }
 
     fn mouse_button(&self, button: u8, down: bool) {
-        if let Some(input) = make_mouse_button_input(button, down) {
-            if self.should_prefer_worker() {
-                let forwarded = try_forward_input_to_worker(
-                    serde_json::json!({
-                        "op": "input",
-                        "kind": "mouse_btn",
-                        "button": button,
-                        "down": down,
-                    }),
-                    false,
-                );
-                if forwarded || !sync_thread_input_desktop() {
-                    return;
-                }
-            }
-            send_inputs(&[input]);
+        if make_mouse_button_input(button, down).is_none() {
+            return;
+        }
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(
+                CoalesceTag::None,
+                DedicatedInputCmd::MouseButton { button, down },
+            );
+        } else {
+            self.core.exec_mouse_button(button, down);
         }
     }
 
     fn wheel(&self, dx: i32, dy: i32) {
-        if self.should_prefer_worker() {
-            let forwarded = try_forward_input_to_worker(
-                serde_json::json!({
-                    "op": "input",
-                    "kind": "wheel",
-                    "dx": dx,
-                    "dy": dy,
-                }),
-                false,
-            );
-            if forwarded || !sync_thread_input_desktop() {
-                return;
-            }
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(CoalesceTag::None, DedicatedInputCmd::Wheel { dx, dy });
+        } else {
+            self.core.exec_wheel(dx, dy);
         }
-        let mut batch = Vec::with_capacity(2);
-        let v = dy.clamp(-MAX_WHEEL_UNITS, MAX_WHEEL_UNITS);
-        let h = dx.clamp(-MAX_WHEEL_UNITS, MAX_WHEEL_UNITS);
-        if v != 0 {
-            batch.push(make_mouse_input(0, 0, v as u32, MOUSEEVENTF_WHEEL));
-        }
-        if h != 0 {
-            batch.push(make_mouse_input(0, 0, h as u32, MOUSEEVENTF_HWHEEL));
-        }
-        send_inputs(&batch);
     }
 
     fn key(&self, code: &str, down: bool) {
-        if let Some(input) = make_scancode_input(code, down) {
-            if code == "CapsLock" && down {
-                let _ = self.caps_lock_toggled.fetch_nand(true, Ordering::AcqRel);
-            }
-            if self.should_prefer_worker() {
-                let forwarded = try_forward_input_to_worker(
-                    serde_json::json!({
-                        "op": "input",
-                        "kind": "key",
-                        "code": code,
-                        "down": down,
-                    }),
-                    false,
-                );
-                if forwarded || !sync_thread_input_desktop() {
-                    return;
-                }
-            }
-            send_inputs(&[input]);
+        if make_scancode_input(code, down).is_none() {
+            return;
+        }
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(
+                CoalesceTag::None,
+                DedicatedInputCmd::Key {
+                    code: code.to_string(),
+                    down,
+                },
+            );
+        } else {
+            self.core.exec_key(code, down);
         }
     }
 
@@ -1001,108 +1590,72 @@ impl InputBackend for Win32InputBackend {
         if text.is_empty() {
             return;
         }
-        if self.should_prefer_worker() {
-            let forwarded = try_forward_input_to_worker(
-                serde_json::json!({
-                    "op": "input",
-                    "kind": "type_text",
-                    "text": text,
-                }),
-                false,
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(
+                CoalesceTag::None,
+                DedicatedInputCmd::TypeText {
+                    text: text.to_string(),
+                },
             );
-            if forwarded || !sync_thread_input_desktop() {
-                return;
-            }
-        }
-        for batch in build_type_text_batches(text) {
-            send_inputs(&batch);
+        } else {
+            self.core.exec_type_text(text);
         }
     }
 
     fn pen_event(&self, sample: PenSample, display: DisplayBounds, virtual_bounds: DisplayBounds) {
-        ensure_per_monitor_dpi_aware();
-        if self.should_prefer_worker() {
-            let coalesce = matches!(sample.phase, PenPhase::Hover | PenPhase::Move);
-            let forwarded = try_forward_input_to_worker(
-                serde_json::json!({
-                    "op": "input",
-                    "event": RecordedInputOp::Pen {
-                        sample,
-                        display,
-                        virtual_bounds,
-                    },
-                }),
-                coalesce,
+        if let Some(ref q) = self.dedicated_queue {
+            let tag = if matches!(sample.phase, PenPhase::Hover | PenPhase::Move) {
+                CoalesceTag::PenMotion
+            } else {
+                CoalesceTag::None
+            };
+            q.push(
+                tag,
+                DedicatedInputCmd::Pen {
+                    sample,
+                    display,
+                    virtual_bounds,
+                },
             );
-            if forwarded || !sync_thread_input_desktop() {
-                return;
-            }
-        }
-        let _ = sync_thread_input_desktop();
-        if self.pen.inject(sample) {
-            return;
-        }
-        let button = if sample.barrel { 2 } else { 0 };
-        match sample.phase {
-            PenPhase::Hover | PenPhase::Move => {
-                self.move_abs(sample.x, sample.y, virtual_bounds);
-            }
-            PenPhase::Down => {
-                self.move_abs(sample.x, sample.y, virtual_bounds);
-                self.mouse_button(button, true);
-            }
-            PenPhase::Up | PenPhase::Cancel => {
-                self.mouse_button(button, false);
-            }
+        } else {
+            self.core.exec_pen_event(sample, display, virtual_bounds);
         }
     }
 
     fn special(&self, action: SpecialAction) {
-        if action == SpecialAction::LockScreen {
-            // SAFETY: `LockWorkStation` takes no pointers and locks the interactive session.
-            let ok = unsafe { LockWorkStation() };
-            if ok != 0 {
-                return;
-            }
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(CoalesceTag::None, DedicatedInputCmd::Special { action });
+        } else {
+            self.core.exec_special(action);
         }
-        if self.should_prefer_worker() {
-            let forwarded = try_forward_input_to_worker(
-                serde_json::json!({
-                    "op": "input",
-                    "kind": "special",
-                    "action": action,
-                }),
-                false,
-            );
-            if forwarded || !sync_thread_input_desktop() {
-                return;
-            }
-        }
-        let chord = special_action_chord(Platform::Windows, action);
-        crate::emit_paced_special_chord(
-            chord,
-            |code, down| {
-                if let Some(inp) = make_scancode_input(code, down) {
-                    send_inputs(&[inp]);
-                }
-            },
-            std::thread::sleep,
-        );
     }
 
     fn reset_caps_lock(&self) {
-        self.restore_caps_lock_if_toggled();
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(CoalesceTag::None, DedicatedInputCmd::ResetCapsLock);
+        } else {
+            self.core.restore_caps_lock_if_toggled();
+        }
     }
 
     fn ensure_caps_lock_off(&self) {
-        if !self.worker_fallback || !is_session_locked_hint() || sync_thread_input_desktop() {
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(CoalesceTag::None, DedicatedInputCmd::EnsureCapsLockOff);
+        } else if !self.core.worker_fallback
+            || !is_session_locked_hint()
+            || sync_thread_input_desktop()
+        {
             ensure_caps_lock_off();
         }
     }
 
     fn reset_state(&self) {
-        self.pen.reset();
-        self.restore_caps_lock_if_toggled();
+        if let Some(ref q) = self.dedicated_queue {
+            q.push(CoalesceTag::None, DedicatedInputCmd::ResetState);
+        } else {
+            self.core.pen.reset();
+            self.core.restore_caps_lock_if_toggled();
+        }
     }
 }
 

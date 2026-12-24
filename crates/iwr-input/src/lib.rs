@@ -13,6 +13,7 @@ pub mod tracker;
 pub mod win32;
 #[cfg(any(windows, test))]
 pub mod win32_pen;
+pub mod win32_routing;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +38,7 @@ pub use linux_uinput::{
     normalize_uinput_axis, syn_report_event, LinuxInputEvent, UINPUT_ABS_MAX,
 };
 pub use tracker::TrackedInputDispatcher;
+pub use win32_routing::Win32InputDiagEvent;
 
 /// Magic `kCGEventSourceUserData` tag stamped on synthetic macOS events posted by `iwr-input`
 /// so local physical-keyboard detectors (e.g., Privacy Curtain emergency exit) ignore them.
