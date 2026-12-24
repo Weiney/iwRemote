@@ -5,6 +5,27 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.8] - 2026-12-25
+
+### Fixed
+
+- **Windows Remote Unlock (LockApp Curtain vs LogonUI & Pipe Timeout)** (#14):
+  - Distinguished Windows 10/11 `LockApp.exe` clock/Spotlight curtain from `LogonUI.exe` on the `Winlogon` desktop so unlock and `WakeAndDismissCurtain` reliably dismiss the curtain with `Space` and wait for `LogonUI` focus before typing credentials.
+  - Split Windows service/worker pipe timeouts with bounded overlapped I/O (`1200ms` for fast control/input operations, `10s` for `Unlock`), stopped swallowing `SetThreadDesktop` attachment failures so password keystrokes are never injected into the wrong desktop, and reported `requiresService` / `canUnlock` accurately when `iwRemoteService` is not running.
+- **Windows Post-Unlock Control Recovery & Caller-Verified Elevated-Window Fallback** (#14):
+  - Moved host Win32 input injection onto a dedicated bounded windowless OS thread (`iwr-win32-input`), attached the active input desktop before foreground probing so elevated windows no longer pin `locked = true`, and eliminated the silent-drop dead zone by resetting `SESSION_LOCKED_HINT` and falling back to local `SendInput` whenever the worker rejects unlocked-desktop input.
+  - Verified `SendInput` return counts and `GetLastError()`, added a controlled SYSTEM `--winlogon-worker` UIPI fallback path when `iwRemoteService` is running and an authenticated `Control` session is active — gated by 3-layer caller verification (client PID executable path matching the installed `iwRemote` binary, active console session binding, and a host-registered control-session token) — and surfaced a one-time client `Notice` (`win32_input_uipi_blocked`) if input remains blocked.
+- **Windows Virtual Display Error Fidelity, Locked Deferral, Parsec VDD & Virtual-Display-Driver** (#14):
+  - Replaced opaque virtual display failure returns with structured `VirtualDisplayError` variants and accurate per-error client `Notice` messages, reserving "driver not installed" strictly for `DriverNotInstalled`.
+  - Deferred Windows virtual display `Ensure` requests while locked without allocating or leaking slots, sending a gentle `Notice` and auto-creating/switching after unlock via `ReconcileViewport`.
+  - Hardened Parsec VDD with a single persistent device handle shared across `ADD`/`UPDATE`/`REMOVE`/`VERSION` IOCTLs and immediate keepalive across display activation; hardened `Virtual-Display-Driver` (`MttVDD`, labeled `Virtual Display Driver (HDR)`) by waiting for pipe recovery after `RELOAD_DRIVER` before `SETDISPLAYCOUNT 1` and applying `SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY)`.
+  - Added runtime `reprobe()` on virtual display ensure (including stale VDD device-path recovery) and allowed verified primary virtual displays on headless or closed-lid hosts.
+
+### Improved
+
+- **Privacy-Safe Windows Host Diagnostics** (#14):
+  - Added rate-limited, non-identifying events in `host-diagnostics.log` for lock-state transitions, unlock attempt outcome and duration (never logging passwords, tokens, or IPs), UIPI denials and worker-fallback usage, and virtual display failure stages with Win32 error codes.
+
 ## [3.1.7] - 2026-12-24
 
 ### Fixed
@@ -138,6 +159,7 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.8]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.8
 [3.1.7]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.7
 [3.1.6]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.6
 [3.1.5]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.5

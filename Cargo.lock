@@ -1237,7 +1237,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "iwr-capture"
-version = "3.1.7"
+version = "3.1.8"
 dependencies = [
  "block2",
  "image",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "iwr-desktop"
-version = "3.1.7"
+version = "3.1.8"
 dependencies = [
  "block2",
  "chacha20poly1305",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "iwr-host"
-version = "3.1.7"
+version = "3.1.8"
 dependencies = [
  "block2",
  "futures-util",
@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "iwr-input"
-version = "3.1.7"
+version = "3.1.8"
 dependencies = [
  "iwr-protocol",
  "libc",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "iwr-lan"
-version = "3.1.7"
+version = "3.1.8"
 dependencies = [
  "iwr-protocol",
  "libc",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "iwr-protocol"
-version = "3.1.7"
+version = "3.1.8"
 dependencies = [
  "base64",
  "chacha20poly1305",
