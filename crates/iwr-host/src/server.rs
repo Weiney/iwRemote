@@ -202,6 +202,8 @@ pub(crate) struct SharedHostState {
     was_locked_on_connect: AtomicBool,
     pending_temp_pw_rotate_on_control_idle: AtomicBool,
     deferred_virtual_displays: Mutex<HashMap<String, DeferredVirtualDisplaySpec>>,
+    #[cfg(test)]
+    defer_windows_vd_on_lock_override: AtomicBool,
     #[cfg_attr(not(windows), allow(dead_code))]
     uipi_notice_sent: AtomicBool,
     #[cfg(windows)]
@@ -696,6 +698,14 @@ impl SharedHostState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.sync_win32_uipi_fallback_token_locked(true);
+    }
+
+    fn should_defer_windows_vd_on_lock(&self) -> bool {
+        #[cfg(test)]
+        if self.defer_windows_vd_on_lock_override.load(Ordering::Acquire) {
+            return true;
+        }
+        cfg!(windows) && !self.fake_capture
     }
 
     fn set_deferred_virtual_display(&self, session_id: &str, spec: DeferredVirtualDisplaySpec) {
@@ -1655,6 +1665,8 @@ pub(crate) fn start_host_server(
         was_locked_on_connect: AtomicBool::new(false),
         pending_temp_pw_rotate_on_control_idle: AtomicBool::new(false),
         deferred_virtual_displays: Mutex::new(HashMap::new()),
+        #[cfg(test)]
+        defer_windows_vd_on_lock_override: AtomicBool::new(false),
         uipi_notice_sent: AtomicBool::new(false),
         #[cfg(windows)]
         uipi_fallback_token: Mutex::new(None),
@@ -4712,11 +4724,10 @@ fn teardown_session_virtual_display_and_restore_windows(
 }
 
 fn should_defer_windows_vd_ensure_while_locked(
-    is_windows_real_host: bool,
-    fake_vdd: bool,
+    defer_windows_vd_on_lock: bool,
     screen_locked: bool,
 ) -> bool {
-    screen_locked && (is_windows_real_host || fake_vdd)
+    screen_locked && defer_windows_vd_on_lock
 }
 
 fn format_virtual_display_error_notice(
@@ -5417,8 +5428,7 @@ async fn execute_display_task(
                         }
                         if !snug_active
                             && should_defer_windows_vd_ensure_while_locked(
-                                cfg!(windows) && !st.fake_capture,
-                                st.fake_vdd,
+                                st.should_defer_windows_vd_on_lock(),
                                 screen_locked,
                             )
                         {
@@ -5573,8 +5583,7 @@ async fn execute_display_task(
                         }
                     } else {
                         if should_defer_windows_vd_ensure_while_locked(
-                            cfg!(windows) && !st.fake_capture,
-                            st.fake_vdd,
+                            st.should_defer_windows_vd_on_lock(),
                             screen_locked,
                         ) {
                             st.set_deferred_virtual_display(
@@ -5681,8 +5690,7 @@ async fn execute_display_task(
                         }
                     }
                     if should_defer_windows_vd_ensure_while_locked(
-                        cfg!(windows) && !st.fake_capture,
-                        st.fake_vdd,
+                        st.should_defer_windows_vd_on_lock(),
                         screen_locked,
                     ) && !st.virtual_display.has_session(&sid)
                     {
@@ -11751,6 +11759,9 @@ mod tests {
             ..Default::default()
         };
         let state = start_host_server(cfg).expect("start host server");
+        state
+            .defer_windows_vd_on_lock_override
+            .store(true, Ordering::Release);
         state.screen_lock.set_simulated_locked(true);
         state.capture.upsert_virtual_display(DisplayInfo {
             id: "cg-10".to_string(),
@@ -13079,6 +13090,9 @@ mod tests {
             diag_log_path: None,
         };
         let state = start_host_server(cfg).expect("start host server");
+        state
+            .defer_windows_vd_on_lock_override
+            .store(true, Ordering::Release);
         state.screen_lock.set_simulated_locked(true);
         let initial_displays = state.refresh_displays_blocking();
         let video_state = Arc::new(SessionVideoState {
