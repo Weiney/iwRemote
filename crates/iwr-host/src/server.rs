@@ -684,7 +684,7 @@ impl SharedHostState {
             self.uipi_notice_sent.store(false, Ordering::Release);
             iwr_input::win32::set_uipi_fallback_token(None);
             if had_token || !only_if_refresh_due {
-                crate::screen_lock::clear_service_control_token();
+                let _ = crate::screen_lock::clear_service_control_token();
             }
         }
     }

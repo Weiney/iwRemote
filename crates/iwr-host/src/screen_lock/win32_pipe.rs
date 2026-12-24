@@ -565,9 +565,7 @@ mod os {
     }
 
     fn pipe_read_line_timeout(handle: HANDLE, timeout_ms: u32) -> Option<Vec<u8>> {
-        let Some(event) = EventGuard::create_manual_reset() else {
-            return None;
-        };
+        let event = EventGuard::create_manual_reset()?;
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         let mut line = Vec::with_capacity(256);
         let mut chunk = [0u8; 512];

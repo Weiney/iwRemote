@@ -54,6 +54,7 @@ pub(super) fn interpret_wts_session_flags(
     }
 }
 
+#[cfg(test)]
 pub(super) fn is_lock_ui_exe_path(path: &str) -> bool {
     matches!(
         classify_foreground_exe_path(path),
