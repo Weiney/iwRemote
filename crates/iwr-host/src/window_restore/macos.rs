@@ -5,6 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use iwr_protocol::DisplayInfo;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(test))]
+use super::healer_gate::CalayerWindowObservation;
+#[cfg(test)]
+pub(super) use super::healer_gate::{
+    detect_calayerhost_windows_needing_heal, CalayerWindowObservation,
+};
 use super::macos_cg::{collect_cg_layer0_windows_opts, with_app_ax_windows, CgWinInfo};
 use super::macos_ffi::{
     ax_set, is_calayerhost_app_pid, is_left_mouse_button_down, kCFBooleanFalse, kCFBooleanTrue,
@@ -383,13 +389,6 @@ fn ensure_ax_trusted_or_warn() -> bool {
     false
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CalayerWindowObservation {
-    pub pid: i32,
-    pub host_display_id: Option<u32>,
-    pub rect: WindowRect,
-}
-
 /// Picks the `cg_id` whose `WindowRect` has the maximum positive `intersection_area` with `win_rect`
 /// (tie-breaking by whether the window center lies inside the display, then lowest index).
 pub(super) fn assign_host_display_id(
@@ -414,33 +413,6 @@ pub(super) fn assign_host_display_id(
         })
         .max_by_key(|(score, _)| *score)
         .map(|(_, cg_id)| cg_id)
-}
-
-/// Returns sorted, deduplicated `(pid, wid)` pairs for CALayerHost windows that appeared,
-/// crossed displays, or resized/moved beyond threshold since `prev`.
-pub(super) fn detect_calayerhost_windows_needing_heal(
-    prev: &BTreeMap<u32, CalayerWindowObservation>,
-    curr: &BTreeMap<u32, CalayerWindowObservation>,
-) -> Vec<(i32, u32)> {
-    let mut targets = Vec::new();
-    for (&wid, obs) in curr {
-        let needs_heal = match prev.get(&wid) {
-            None => true,
-            Some(prev_obs) => {
-                prev_obs.host_display_id != obs.host_display_id
-                    || prev_obs.rect.width.abs_diff(obs.rect.width) > 12
-                    || prev_obs.rect.height.abs_diff(obs.rect.height) > 12
-                    || prev_obs.rect.x.abs_diff(obs.rect.x) > 24
-                    || prev_obs.rect.y.abs_diff(obs.rect.y) > 24
-            }
-        };
-        if needs_heal {
-            targets.push((obs.pid, wid));
-        }
-    }
-    targets.sort_unstable();
-    targets.dedup();
-    targets
 }
 
 #[cfg(not(test))]
@@ -546,19 +518,16 @@ fn heal_calayerhost_windows_excluding(excluded: &HashSet<(i32, u32)>) {
     }
 }
 
-#[cfg(test)]
-pub(super) fn ensure_display_compositor_healer_started() {}
-
-#[cfg(test)]
-pub(super) fn schedule_compositor_heal() {}
-
 #[cfg(not(test))]
 mod compositor_healer {
     use std::collections::BTreeMap;
     use std::ffi::c_void;
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, OnceLock};
 
+    use super::super::healer_gate::{
+        CalayerWindowObservation, CompositorHealerGate, COMPOSITOR_HEALER_COOLDOWN,
+    };
+    use super::super::healer_loop::{run_healer_loop_with_ops, HealerOps, HealerTiming};
     use super::super::macos_ffi::{
         is_left_mouse_button_down, rect_from_cg, CGDisplayBounds,
         CGDisplayRegisterReconfigurationCallback, CGGetActiveDisplayList,
@@ -566,21 +535,10 @@ mod compositor_healer {
     };
     use super::super::WindowRect;
     use super::{
-        detect_calayerhost_windows_needing_heal, heal_calayerhost_windows,
-        heal_specific_calayerhost_windows, snapshot_calayerhost_windows, CalayerWindowObservation,
+        heal_calayerhost_windows, heal_specific_calayerhost_windows, snapshot_calayerhost_windows,
     };
 
-    struct CompositorHealerState {
-        gen: Mutex<u64>,
-        cv: Condvar,
-    }
-
-    enum HealerWakeAction {
-        FullHeal(u64),
-        TargetedHeal(Vec<(i32, u32)>),
-    }
-
-    static COMPOSITOR_HEALER: OnceLock<Arc<CompositorHealerState>> = OnceLock::new();
+    static COMPOSITOR_HEALER: OnceLock<Arc<CompositorHealerGate>> = OnceLock::new();
 
     fn active_displays_with_bounds() -> Vec<(u32, WindowRect)> {
         let mut ids = [0u32; 16];
@@ -610,27 +568,42 @@ mod compositor_healer {
         _user_info: *mut c_void,
     ) {
         if (flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG) == 0 {
-            schedule_compositor_heal();
+            if let Some(gate) = COMPOSITOR_HEALER.get() {
+                let _ = gate.schedule_heal_if_active();
+            }
         }
     }
 
-    pub(in super::super) fn schedule_compositor_heal() {
-        let Some(state) = COMPOSITOR_HEALER.get() else {
-            return;
-        };
-        let mut gen = state.gen.lock().unwrap_or_else(|e| e.into_inner());
-        *gen = gen.wrapping_add(1);
-        state.cv.notify_all();
+    struct MacosHealerOps;
+
+    impl HealerOps for MacosHealerOps {
+        fn active_displays_with_bounds(&mut self) -> Vec<(u32, WindowRect)> {
+            active_displays_with_bounds()
+        }
+
+        fn snapshot_calayerhost_windows(
+            &mut self,
+            displays: &[(u32, WindowRect)],
+        ) -> BTreeMap<u32, CalayerWindowObservation> {
+            snapshot_calayerhost_windows(displays)
+        }
+
+        fn is_left_mouse_button_down(&mut self) -> bool {
+            is_left_mouse_button_down()
+        }
+
+        fn heal_calayerhost_windows(&mut self) {
+            heal_calayerhost_windows();
+        }
+
+        fn heal_specific_calayerhost_windows(&mut self, targets: &[(i32, u32)]) {
+            heal_specific_calayerhost_windows(targets);
+        }
     }
 
-    pub(in super::super) fn ensure_display_compositor_healer_started() {
-        COMPOSITOR_HEALER.get_or_init(|| {
-            // Kick generation `1` on startup so launching iwRemote heals any already-broken
-            // Electron/Chromium window after the initial debounce.
-            let state = Arc::new(CompositorHealerState {
-                gen: Mutex::new(1),
-                cv: Condvar::new(),
-            });
+    pub(in super::super) fn compositor_healer_gate() -> Arc<CompositorHealerGate> {
+        Arc::clone(COMPOSITOR_HEALER.get_or_init(|| {
+            let gate = Arc::new(CompositorHealerGate::new(COMPOSITOR_HEALER_COOLDOWN));
             // SAFETY: [Category 8 — FFI boundary UB] `on_display_reconfigured` has the exact
             // `CGDisplayReconfigurationCallBack` ABI and static lifetime; `user_info` is null.
             let _ = unsafe {
@@ -639,151 +612,16 @@ mod compositor_healer {
                     std::ptr::null_mut(),
                 )
             };
-            let thread_state = Arc::clone(&state);
+            let thread_gate = Arc::clone(&gate);
             let _ = std::thread::Builder::new()
                 .name("iwr-macos-compositor-healer".to_string())
-                .spawn(move || run_healer_loop(thread_state));
-            state
-        });
-    }
-
-    fn wait_until_deadline_or_gen(
-        state: &CompositorHealerState,
-        expected_gen: u64,
-        wait_dur: Duration,
-    ) -> bool {
-        let mut gen = state.gen.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = Instant::now() + wait_dur;
-        loop {
-            if *gen != expected_gen {
-                return false;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return true;
-            }
-            let (next_gen, _) = state
-                .cv
-                .wait_timeout(gen, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            gen = next_gen;
-        }
-    }
-
-    fn run_healer_loop(state: Arc<CompositorHealerState>) {
-        let mut last_seen_gen: u64 = 0;
-        let mut last_active_displays = active_displays_with_bounds();
-        let mut last_calayer_windows: BTreeMap<u32, CalayerWindowObservation> = BTreeMap::new();
-
-        loop {
-            let action = {
-                let mut gen = state.gen.lock().unwrap_or_else(|e| e.into_inner());
-                let mut targeted: Option<Vec<(i32, u32)>> = None;
-                while *gen == last_seen_gen {
-                    let (next_gen, timeout_res) = state
-                        .cv
-                        .wait_timeout(gen, Duration::from_millis(750))
-                        .unwrap_or_else(|e| e.into_inner());
-                    gen = next_gen;
-                    if *gen == last_seen_gen && timeout_res.timed_out() {
-                        let current_displays = active_displays_with_bounds();
-                        if current_displays != last_active_displays {
-                            let has_displays = !current_displays.is_empty();
-                            last_active_displays = current_displays;
-                            if has_displays {
-                                *gen = gen.wrapping_add(1);
-                            }
-                        } else if !is_left_mouse_button_down() {
-                            let curr_wins = snapshot_calayerhost_windows(&current_displays);
-                            let targets = detect_calayerhost_windows_needing_heal(
-                                &last_calayer_windows,
-                                &curr_wins,
-                            );
-                            if targets.is_empty() {
-                                last_calayer_windows = curr_wins;
-                            } else {
-                                targeted = Some(targets);
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if let Some(targets) = targeted {
-                    HealerWakeAction::TargetedHeal(targets)
-                } else {
-                    let mut observed_gen = *gen;
-                    let mut deadline = Instant::now() + Duration::from_millis(300);
-                    loop {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        let (next_gen, _) = state
-                            .cv
-                            .wait_timeout(gen, deadline.saturating_duration_since(now))
-                            .unwrap_or_else(|e| e.into_inner());
-                        gen = next_gen;
-                        if *gen != observed_gen {
-                            observed_gen = *gen;
-                            deadline = Instant::now() + Duration::from_millis(300);
-                        }
-                    }
-                    last_seen_gen = observed_gen;
-                    last_active_displays = active_displays_with_bounds();
-                    HealerWakeAction::FullHeal(observed_gen)
-                }
-            };
-
-            match action {
-                HealerWakeAction::FullHeal(settled_gen) => {
-                    heal_calayerhost_windows();
-                    last_calayer_windows =
-                        snapshot_calayerhost_windows(&active_displays_with_bounds());
-
-                    if wait_until_deadline_or_gen(&state, settled_gen, Duration::from_millis(900)) {
-                        heal_calayerhost_windows();
-                        last_calayer_windows =
-                            snapshot_calayerhost_windows(&active_displays_with_bounds());
-                    }
-                }
-                HealerWakeAction::TargetedHeal(_initial_targets) => {
-                    std::thread::sleep(Duration::from_millis(220));
-                    let gen_changed = {
-                        let gen = state.gen.lock().unwrap_or_else(|e| e.into_inner());
-                        *gen != last_seen_gen
-                    };
-                    if gen_changed || is_left_mouse_button_down() {
-                        continue;
-                    }
-                    let settled_displays = active_displays_with_bounds();
-                    let settled_wins = snapshot_calayerhost_windows(&settled_displays);
-                    let settled_targets = detect_calayerhost_windows_needing_heal(
-                        &last_calayer_windows,
-                        &settled_wins,
-                    );
-                    if settled_targets.is_empty() {
-                        last_calayer_windows = settled_wins;
-                        continue;
-                    }
-                    heal_specific_calayerhost_windows(&settled_targets);
-                    last_calayer_windows =
-                        snapshot_calayerhost_windows(&active_displays_with_bounds());
-
-                    if wait_until_deadline_or_gen(&state, last_seen_gen, Duration::from_millis(700))
-                        && !is_left_mouse_button_down()
-                    {
-                        heal_specific_calayerhost_windows(&settled_targets);
-                        last_calayer_windows =
-                            snapshot_calayerhost_windows(&active_displays_with_bounds());
-                    }
-                }
-            }
-        }
+                .spawn(move || {
+                    run_healer_loop_with_ops(thread_gate, HealerTiming::PRODUCTION, MacosHealerOps)
+                });
+            gate
+        }))
     }
 }
 
 #[cfg(not(test))]
-pub(super) use compositor_healer::{
-    ensure_display_compositor_healer_started, schedule_compositor_heal,
-};
+pub(super) use compositor_healer::compositor_healer_gate;

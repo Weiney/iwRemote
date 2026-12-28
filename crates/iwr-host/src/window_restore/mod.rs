@@ -1,3 +1,7 @@
+#[cfg(any(target_os = "macos", test))]
+mod healer_gate;
+#[cfg(any(target_os = "macos", test))]
+mod healer_loop;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -16,6 +20,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use iwr_input::DisplayBounds;
@@ -443,12 +449,31 @@ fn remove_baseline_marker(path: &Path) -> io::Result<()> {
     }
 }
 
+/// RAII guard keeping the macOS compositor healer active while an authenticated
+/// remote visual session (`Control` or `View`) is live. Dropping the last guard
+/// transitions the healer into a bounded cooldown window before returning to idle.
+pub struct VisualSessionHealerGuard {
+    #[cfg(any(target_os = "macos", test))]
+    _inner: healer_gate::VisualSessionGuardInner,
+}
+
+impl VisualSessionHealerGuard {
+    fn noop() -> Self {
+        Self {
+            #[cfg(any(target_os = "macos", test))]
+            _inner: healer_gate::VisualSessionGuardInner::noop(),
+        }
+    }
+}
+
 pub struct WindowRestoreManager {
     fake_mode: bool,
     marker_path: Option<PathBuf>,
     marker_io_lock: Mutex<()>,
     pending_crash_baseline: Mutex<Option<WindowBaseline>>,
     baseline: Mutex<Option<WindowBaseline>>,
+    #[cfg(any(target_os = "macos", test))]
+    healer_gate: Option<Arc<healer_gate::CompositorHealerGate>>,
 }
 
 impl WindowRestoreManager {
@@ -477,25 +502,55 @@ impl WindowRestoreManager {
                 }
             }
         });
-        let mgr = Self {
+        #[cfg(all(target_os = "macos", not(test)))]
+        let healer_gate = (!is_fake).then(macos::compositor_healer_gate);
+        #[cfg(test)]
+        let healer_gate = (!is_fake).then(|| {
+            Arc::new(healer_gate::CompositorHealerGate::new(
+                healer_gate::COMPOSITOR_HEALER_COOLDOWN,
+            ))
+        });
+        Self {
             fake_mode,
             marker_path: effective_marker,
             marker_io_lock: Mutex::new(()),
             pending_crash_baseline: Mutex::new(pending_crash_baseline),
             baseline: Mutex::new(None),
-        };
-        if !mgr.is_fake() {
-            #[cfg(target_os = "macos")]
-            macos::ensure_display_compositor_healer_started();
+            #[cfg(any(target_os = "macos", test))]
+            healer_gate,
         }
-        mgr
+    }
+
+    pub fn acquire_visual_session_guard(&self) -> VisualSessionHealerGuard {
+        if self.is_fake() {
+            return VisualSessionHealerGuard::noop();
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(ref gate) = self.healer_gate {
+            return VisualSessionHealerGuard {
+                _inner: gate.acquire_visual_session(),
+            };
+        }
+        VisualSessionHealerGuard::noop()
     }
 
     pub fn schedule_compositor_heal(&self) {
-        #[cfg(target_os = "macos")]
-        if !self.is_fake() {
-            macos::ensure_display_compositor_healer_started();
-            macos::schedule_compositor_heal();
+        if self.is_fake() {
+            return;
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(ref gate) = self.healer_gate {
+            let _ = gate.schedule_heal_if_active();
+        }
+    }
+
+    fn enter_compositor_heal_cooldown_and_schedule(&self) {
+        if self.is_fake() {
+            return;
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(ref gate) = self.healer_gate {
+            gate.enter_cooldown_and_schedule_heal();
         }
     }
 
@@ -545,6 +600,7 @@ impl WindowRestoreManager {
         };
         restore(&base);
         self.clear_marker();
+        self.enter_compositor_heal_cooldown_and_schedule();
         true
     }
 
@@ -749,7 +805,7 @@ impl WindowRestoreManager {
                 .unwrap_or_default()
         };
         Self::restore_platform(&entries, &adjusted, true);
-        self.schedule_compositor_heal();
+        self.enter_compositor_heal_cooldown_and_schedule();
     }
 
     pub fn evacuate_and_restore_before_teardown(
@@ -769,7 +825,7 @@ impl WindowRestoreManager {
         self.restore_and_clear_with(|taken| {
             Self::restore_platform(&taken.entries, displays, true);
         });
-        self.schedule_compositor_heal();
+        self.enter_compositor_heal_cooldown_and_schedule();
     }
 
     pub fn restore_and_clear_to(
