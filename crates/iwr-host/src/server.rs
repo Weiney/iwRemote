@@ -84,7 +84,7 @@ use crate::virtual_display::{
     crop_rgba_frame, preset_dimensions, VdHostDiagnostics, VirtualDisplayError,
     VirtualDisplayManager, VirtualViewportCrop,
 };
-use crate::window_restore::WindowRestoreManager;
+use crate::window_restore::{VisualSessionHealerGuard, WindowRestoreManager};
 use crate::workbench::WorkbenchManager;
 use crate::{
     ActiveHostSession, HostConfigPatch, HostRuntimeEvent, HostServerConfig, PasswordSnapshot,
@@ -165,6 +165,7 @@ struct LiveSessionRecord {
     auth_kind: SessionAuthKind,
     unattended_curtain_activated: bool,
     local_emergency_exit_triggered: bool,
+    _healer_guard: Option<VisualSessionHealerGuard>,
 }
 
 #[derive(Debug, Clone)]
@@ -729,6 +730,15 @@ impl SharedHostState {
             .remove(session_id);
     }
 
+    fn acquire_visual_session_healer_guard(
+        &self,
+        authenticated: bool,
+        mode: SessionMode,
+    ) -> Option<VisualSessionHealerGuard> {
+        (authenticated && matches!(mode, SessionMode::Control | SessionMode::View))
+            .then(|| self.window_restore.acquire_visual_session_guard())
+    }
+
     /// Atomically verifies the reciprocal-control / self-connection loop guard while
     /// holding `outbound_targets` and `sessions` locks together, then inserts the
     /// authenticated session record if allowed.
@@ -749,7 +759,7 @@ impl SharedHostState {
     ) -> Result<(), AuthFailReason> {
         let active_display_is_virtual =
             is_display_id_virtual(&self.cached_displays(), &active_display_id);
-        let (snapshot, became_clipboard_active, recorded_initial_lock) = {
+        let (snapshot, became_clipboard_active, recorded_initial_lock, _replaced) = {
             let outbound = self
                 .outbound_targets
                 .read()
@@ -780,7 +790,8 @@ impl SharedHostState {
                     && r.permissions.control
             });
             let is_control_now = summary.mode == SessionMode::Control && permissions.control;
-            guard.insert(
+            let healer_guard = self.acquire_visual_session_healer_guard(true, summary.mode);
+            let replaced = guard.insert(
                 summary.session_id.clone(),
                 LiveSessionRecord {
                     summary,
@@ -796,6 +807,7 @@ impl SharedHostState {
                     auth_kind,
                     unattended_curtain_activated,
                     local_emergency_exit_triggered,
+                    _healer_guard: healer_guard,
                 },
             );
             let has_clip_now = guard
@@ -814,6 +826,7 @@ impl SharedHostState {
                 guard.values().map(|r| r.summary.clone()).collect(),
                 !had_clip && has_clip_now,
                 initial_lock,
+                replaced,
             )
         };
         if let Some(locked) = recorded_initial_lock {
@@ -844,7 +857,7 @@ impl SharedHostState {
     ) {
         let active_display_is_virtual =
             is_display_id_virtual(&self.cached_displays(), &active_display_id);
-        let (snapshot, became_clipboard_active, recorded_initial_lock) = {
+        let (snapshot, became_clipboard_active, recorded_initial_lock, _replaced) = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let had_clip = guard
                 .values()
@@ -856,7 +869,8 @@ impl SharedHostState {
             });
             let is_control_now =
                 authenticated && summary.mode == SessionMode::Control && permissions.control;
-            guard.insert(
+            let healer_guard = self.acquire_visual_session_healer_guard(authenticated, summary.mode);
+            let replaced = guard.insert(
                 summary.session_id.clone(),
                 LiveSessionRecord {
                     summary,
@@ -872,6 +886,7 @@ impl SharedHostState {
                     auth_kind,
                     unattended_curtain_activated,
                     local_emergency_exit_triggered,
+                    _healer_guard: healer_guard,
                 },
             );
             let has_clip_now = guard
@@ -890,6 +905,7 @@ impl SharedHostState {
                 guard.values().map(|r| r.summary.clone()).collect(),
                 !had_clip && has_clip_now,
                 initial_lock,
+                replaced,
             )
         };
         if let Some(locked) = recorded_initial_lock {
@@ -1046,7 +1062,7 @@ impl SharedHostState {
 
     fn remove_session_record(&self, session_id: &str) -> RemovedSessionInfo {
         self.clear_deferred_virtual_display(session_id);
-        let (removed, info) = {
+        let (removed, info, removed_rec) = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let prev = guard.remove(session_id);
             let info = RemovedSessionInfo {
@@ -1072,12 +1088,12 @@ impl SharedHostState {
                     (!r.active_display_id.is_empty()).then(|| r.active_display_id.clone())
                 }),
             };
-            if prev.is_some() {
-                (Some(guard.values().map(|r| r.summary.clone()).collect()), info)
-            } else {
-                (None, info)
-            }
+            let snapshot = prev
+                .is_some()
+                .then(|| guard.values().map(|r| r.summary.clone()).collect());
+            (snapshot, info, prev)
         };
+        drop(removed_rec);
         if let Some(snapshot) = removed {
             self.emit_event(HostRuntimeEvent::SessionsChanged { sessions: snapshot });
         }
@@ -2688,6 +2704,24 @@ pub(crate) async fn handle_ws_connection<S>(
 
     let (kick_tx, mut kick_rx) = watch::channel(false);
 
+    struct SessionRecordDropGuard {
+        state: Arc<SharedHostState>,
+        session_id: String,
+        disarmed: bool,
+    }
+    impl Drop for SessionRecordDropGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let _ = self.state.remove_session_record(&self.session_id);
+            }
+        }
+    }
+    let mut session_record_guard = SessionRecordDropGuard {
+        state: state.clone(),
+        session_id: session_id.clone(),
+        disarmed: false,
+    };
+
     let auth_outcome = run_auth_phase(
         &session_id,
         peer_addr,
@@ -2766,6 +2800,7 @@ pub(crate) async fn handle_ws_connection<S>(
     .await
     .ok()
     .flatten();
+    session_record_guard.disarmed = true;
     if let Some(action) = end_action {
         apply_session_end_action(action, &state);
     }
@@ -3257,7 +3292,6 @@ where
             let displays = st_for_init.refresh_displays_blocking();
             if observe_windows {
                 st_for_init.window_restore.observe_physical_windows(&displays);
-                st_for_init.window_restore.schedule_compositor_heal();
             }
             let allow_unlock = st_for_init
                 .config
@@ -3606,9 +3640,12 @@ where
     if !matches!(mode, SessionMode::File | SessionMode::Terminal) {
         let st_wake = state.clone();
         tokio::task::spawn_blocking(move || {
+            let was_asleep = st_wake.is_display_asleep();
             st_wake.wake_display();
             st_wake.sync_session_keep_awake_blocking();
-            st_wake.window_restore.schedule_compositor_heal();
+            if was_asleep {
+                st_wake.window_restore.schedule_compositor_heal();
+            }
         });
     }
     if let Some(prev_sid) = superseded_session_id {
@@ -13243,6 +13280,152 @@ mod tests {
             )),
             "expected DisplayChanged to virtual display after unlock, got {msgs_after:?}"
         );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn visual_session_healer_guard_tracks_authenticated_control_and_view_only() {
+        let cfg = HostServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            fake_capture: true,
+            ..Default::default()
+        };
+        let state = start_host_server(cfg).expect("start host server");
+
+        let make_summary = |sid: &str, mode: SessionMode, host_fp: Option<String>| ActiveHostSession {
+            session_id: sid.to_string(),
+            controller: HelloClientInfo {
+                id: format!("ctl-{sid}"),
+                name: "Controller".to_string(),
+                platform: Platform::Macos,
+                host_fingerprint: host_fp,
+            },
+            remote_addr: "127.0.0.1:50001".to_string(),
+            mode,
+            started_at: 1,
+            state: "connected".to_string(),
+        };
+
+        // 1. Unauthenticated awaiting-approval Control session does NOT hold a healer guard.
+        let (c0, _r0) = mpsc::unbounded_channel();
+        let (k0, _kr0) = watch::channel(false);
+        state.upsert_session_record(
+            make_summary("sess-pending", SessionMode::Control, None),
+            c0,
+            k0,
+            false,
+            Permissions::default(),
+            String::new(),
+            false,
+            None,
+            None,
+            SessionAuthKind::InteractiveApproval,
+            false,
+            false,
+        );
+        assert!(state
+            .sessions
+            .lock()
+            .unwrap()
+            .get("sess-pending")
+            .unwrap()
+            ._healer_guard
+            .is_none());
+
+        // 2. Authenticated File and Terminal sessions do NOT hold a healer guard.
+        for (sid, mode) in [
+            ("sess-file", SessionMode::File),
+            ("sess-term", SessionMode::Terminal),
+        ] {
+            let (c, _r) = mpsc::unbounded_channel();
+            let (k, _kr) = watch::channel(false);
+            state
+                .try_upsert_authenticated_session_record(
+                    make_summary(sid, mode, None),
+                    c,
+                    k,
+                    Permissions::default(),
+                    String::new(),
+                    false,
+                    None,
+                    None,
+                    SessionAuthKind::UnattendedCredential,
+                    false,
+                    false,
+                )
+                .expect("non-visual session should insert");
+            assert!(state
+                .sessions
+                .lock()
+                .unwrap()
+                .get(sid)
+                .unwrap()
+                ._healer_guard
+                .is_none());
+        }
+
+        // 3. Self-connection rejected Control session is never inserted.
+        let (c_self, _r_self) = mpsc::unbounded_channel();
+        let (k_self, _kr_self) = watch::channel(false);
+        let rejected = state.try_upsert_authenticated_session_record(
+            make_summary(
+                "sess-self",
+                SessionMode::Control,
+                Some(state.fingerprint.clone()),
+            ),
+            c_self,
+            k_self,
+            Permissions::default(),
+            "synthetic-0".to_string(),
+            false,
+            None,
+            None,
+            SessionAuthKind::UnattendedCredential,
+            false,
+            false,
+        );
+        assert!(rejected.is_err());
+        assert!(!state.sessions.lock().unwrap().contains_key("sess-self"));
+
+        // 4. Authenticated Control & View sessions hold healer guards until removed.
+        for (sid, mode) in [
+            ("sess-ctl", SessionMode::Control),
+            ("sess-view", SessionMode::View),
+        ] {
+            let (c, _r) = mpsc::unbounded_channel();
+            let (k, _kr) = watch::channel(false);
+            state
+                .try_upsert_authenticated_session_record(
+                    make_summary(sid, mode, None),
+                    c,
+                    k,
+                    Permissions::default(),
+                    "synthetic-0".to_string(),
+                    false,
+                    None,
+                    None,
+                    SessionAuthKind::UnattendedCredential,
+                    false,
+                    false,
+                )
+                .expect("visual session should insert");
+            assert!(state
+                .sessions
+                .lock()
+                .unwrap()
+                .get(sid)
+                .unwrap()
+                ._healer_guard
+                .is_some());
+        }
+
+        let removed_ctl = state.remove_session_record("sess-ctl");
+        assert!(removed_ctl.was_authenticated_desktop);
+        assert!(state.has_active_desktop_sessions());
+        let removed_view = state.remove_session_record("sess-view");
+        assert!(removed_view.was_authenticated_desktop);
+        assert!(!state.has_active_desktop_sessions());
 
         state.shutdown();
     }

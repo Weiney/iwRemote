@@ -3533,6 +3533,11 @@ impl WindowManager {
             .map(|w| w.webview_id.clone())
             .collect();
 
+        if viewer_ids.is_empty() {
+            self.shortcut_grab.stop();
+            return;
+        }
+
         for wid in viewer_ids {
             let is_focused = focused_wid_owned.as_deref() == Some(wid.as_str());
             let entry = self.viewer_grab_states.entry(wid.clone()).or_default();

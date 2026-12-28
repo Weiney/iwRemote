@@ -1127,3 +1127,428 @@ fn detect_calayerhost_windows_needing_heal_catches_physical_to_snug_move_and_ign
         None
     );
 }
+
+#[test]
+fn healer_gate_clean_startup_idle_and_idle_display_reconfig_ignored() {
+    use std::time::{Duration, Instant};
+
+    use super::healer_gate::{CompositorHealerGate, COMPOSITOR_HEALER_COOLDOWN};
+    use super::healer_loop::HealerTiming;
+
+    assert_eq!(COMPOSITOR_HEALER_COOLDOWN, Duration::from_secs(10));
+    assert!(HealerTiming::PRODUCTION.poll_interval > Duration::ZERO);
+    assert!(HealerTiming::PRODUCTION.full_heal_debounce > Duration::ZERO);
+
+    let t0 = Instant::now();
+    let gate = Arc::new(CompositorHealerGate::new(COMPOSITOR_HEALER_COOLDOWN));
+
+    // Clean startup begins idle with gen == 0 (no startup FullHeal).
+    let initial = gate.snapshot_at(t0);
+    assert_eq!(initial.active_visual_sessions, 0);
+    assert!(!initial.in_cooldown);
+    assert!(!initial.is_active);
+    assert_eq!(initial.gen, 0);
+    assert!(initial.needs_baseline_seed);
+
+    // Idle display reconfiguration is a strict no-op (does not increment gen or activate).
+    assert!(!gate.schedule_heal_if_active_at(t0));
+    assert!(!gate.schedule_heal_if_active_at(t0 + Duration::from_secs(5)));
+    let after_reconfig = gate.snapshot_at(t0 + Duration::from_secs(5));
+    assert_eq!(after_reconfig.gen, 0);
+    assert!(!after_reconfig.is_active);
+    assert!(!after_reconfig.in_cooldown);
+}
+
+#[test]
+fn healer_gate_visual_session_refcount_overlap_and_bounded_cooldown_expiry() {
+    use std::time::{Duration, Instant};
+
+    use super::healer_gate::CompositorHealerGate;
+
+    let cooldown = Duration::from_secs(10);
+    let t0 = Instant::now();
+    let gate = Arc::new(CompositorHealerGate::new(cooldown));
+
+    // Idle -> Active (session 1) activates cleanly with needs_baseline_seed=true and gen=0 (no spurious FullHeal).
+    let guard1 = gate.acquire_visual_session_at(t0);
+    let s1 = gate.snapshot_at(t0);
+    assert_eq!(s1.active_visual_sessions, 1);
+    assert!(s1.is_active);
+    assert!(!s1.in_cooldown);
+    assert_eq!(s1.gen, 0);
+    assert!(s1.needs_baseline_seed);
+
+    // While active, display reconfig / schedule_compositor_heal is honored.
+    assert!(gate.schedule_heal_if_active_at(t0 + Duration::from_secs(1)));
+    assert_eq!(gate.snapshot_at(t0 + Duration::from_secs(1)).gen, 1);
+
+    // Overlapping second visual session increments refcount without resetting or entering cooldown.
+    let guard2 = gate.acquire_visual_session_at(t0 + Duration::from_secs(2));
+    assert_eq!(
+        gate.snapshot_at(t0 + Duration::from_secs(2))
+            .active_visual_sessions,
+        2
+    );
+
+    // First session disconnects: still active (refcount == 1), NOT in cooldown yet.
+    guard1.release_at(t0 + Duration::from_secs(3));
+    let s_overlap = gate.snapshot_at(t0 + Duration::from_secs(3));
+    assert_eq!(s_overlap.active_visual_sessions, 1);
+    assert!(s_overlap.is_active);
+    assert!(!s_overlap.in_cooldown);
+
+    // Last session disconnects at t = 4s: enters bounded 10s cooldown [4s, 14s).
+    let t_disconnect = t0 + Duration::from_secs(4);
+    guard2.release_at(t_disconnect);
+    let s_cool = gate.snapshot_at(t_disconnect + Duration::from_secs(9));
+    assert_eq!(s_cool.active_visual_sessions, 0);
+    assert!(s_cool.in_cooldown);
+    assert!(s_cool.is_active);
+    assert!(gate.schedule_heal_if_active_at(t_disconnect + Duration::from_secs(9)));
+    assert_eq!(
+        gate.snapshot_at(t_disconnect + Duration::from_secs(9)).gen,
+        2
+    );
+
+    // Once cooldown expires at t = 14s, gate returns to idle and ignores display reconfigs.
+    let t_expired = t_disconnect + cooldown;
+    let s_idle = gate.snapshot_at(t_expired);
+    assert_eq!(s_idle.active_visual_sessions, 0);
+    assert!(!s_idle.in_cooldown);
+    assert!(!s_idle.is_active);
+    assert!(!gate.schedule_heal_if_active_at(t_expired));
+    assert_eq!(gate.snapshot_at(t_expired).gen, 2);
+
+    // Defensive extra release cannot underflow below 0 or re-open cooldown.
+    gate.release_visual_session_at(t_expired + Duration::from_secs(1));
+    let s_after_extra = gate.snapshot_at(t_expired + Duration::from_secs(1));
+    assert_eq!(s_after_extra.active_visual_sessions, 0);
+    assert!(!s_after_extra.is_active);
+    assert!(!s_after_extra.in_cooldown);
+
+    // Re-acquiring after cooldown expiry transitions Idle -> Active and requests clean baseline seed.
+    let guard3 = gate.acquire_visual_session_at(t_expired + Duration::from_secs(2));
+    let s_re = gate.snapshot_at(t_expired + Duration::from_secs(2));
+    assert_eq!(s_re.active_visual_sessions, 1);
+    assert!(s_re.is_active);
+    assert!(s_re.needs_baseline_seed);
+    assert_eq!(s_re.gen, 2);
+    guard3.release_at(t_expired + Duration::from_secs(3));
+}
+
+#[test]
+fn window_restore_crash_marker_recovery_opens_bounded_healer_cooldown_and_drop_safety() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use super::healer_gate::COMPOSITOR_HEALER_COOLDOWN;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "iwr-healer-crash-marker-test-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let marker_path = dir.join("window-baseline-restore.json");
+
+    // 1. Clean startup (no marker file) stays idle and ignores idle schedule_compositor_heal.
+    let clean_mgr = WindowRestoreManager::new_with_marker_path(false, Some(marker_path.clone()));
+    let clean_gate = clean_mgr
+        .healer_gate
+        .as_ref()
+        .expect("non-fake manager in test must have healer gate");
+    assert!(!clean_mgr.recover_from_crash_marker_with(|_| {}));
+    clean_mgr.schedule_compositor_heal();
+    let clean_snap = clean_gate.snapshot_at(Instant::now());
+    assert!(!clean_snap.is_active);
+    assert!(!clean_snap.in_cooldown);
+    assert_eq!(clean_snap.gen, 0);
+
+    // 2. Abrupt drop / panic unwind releases visual session guard back to 0 and enters cooldown.
+    let outer_guard = clean_mgr.acquire_visual_session_guard();
+    assert_eq!(clean_gate.snapshot_at(Instant::now()).active_visual_sessions, 1);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _inner_guard = clean_mgr.acquire_visual_session_guard();
+        assert_eq!(
+            clean_gate.snapshot_at(Instant::now()).active_visual_sessions,
+            2
+        );
+        panic!("simulated abrupt session abort");
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(clean_gate.snapshot_at(Instant::now()).active_visual_sessions, 1);
+    drop(outer_guard);
+    let post_drop_now = Instant::now();
+    let post_drop = clean_gate.snapshot_at(post_drop_now);
+    assert_eq!(post_drop.active_visual_sessions, 0);
+    assert!(post_drop.in_cooldown);
+    assert!(!clean_gate.is_active_at(post_drop_now + COMPOSITOR_HEALER_COOLDOWN + Duration::from_secs(1)));
+
+    // 3. Persist a crash marker, drop manager without restore_and_clear, and construct a fresh manager.
+    assert!(clean_mgr.capture_if_empty_with(WindowBaseline::default));
+    assert!(marker_path.exists());
+    drop(clean_mgr);
+
+    let crash_mgr = WindowRestoreManager::new_with_marker_path(false, Some(marker_path.clone()));
+    let crash_gate = crash_mgr
+        .healer_gate
+        .as_ref()
+        .expect("non-fake manager in test must have healer gate");
+    assert!(crash_mgr.has_pending_crash_marker());
+    // Before recover_from_crash_marker runs, healer is still parked idle.
+    assert!(!crash_gate.snapshot_at(Instant::now()).is_active);
+    assert_eq!(crash_gate.snapshot_at(Instant::now()).gen, 0);
+
+    // Running real crash-baseline recovery opens the bounded cooldown window and schedules heal.
+    assert!(crash_mgr.recover_from_crash_marker_with(|_| {}));
+    let recovered_now = Instant::now();
+    let recovered_snap = crash_gate.snapshot_at(recovered_now);
+    assert_eq!(recovered_snap.active_visual_sessions, 0);
+    assert!(recovered_snap.in_cooldown);
+    assert!(recovered_snap.is_active);
+    assert_eq!(recovered_snap.gen, 1);
+    // And returns to sleeping idle once bounded cooldown expires.
+    assert!(!crash_gate.is_active_at(recovered_now + COMPOSITOR_HEALER_COOLDOWN + Duration::from_secs(1)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn healer_loop_idle_sleep_baseline_seed_active_heal_and_cooldown_return_to_idle() {
+    use std::collections::BTreeMap;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::healer_gate::{CalayerWindowObservation, CompositorHealerGate};
+    use super::healer_loop::{run_healer_loop_with_ops, HealerOps, HealerTiming};
+
+    #[derive(Default)]
+    struct FakeState {
+        displays: Vec<(u32, WindowRect)>,
+        windows: BTreeMap<u32, CalayerWindowObservation>,
+        mouse_down: bool,
+        display_calls: usize,
+        snapshot_calls: usize,
+        full_heal_calls: usize,
+        targeted_heals: Vec<Vec<(i32, u32)>>,
+    }
+
+    struct FakeHealerShared {
+        state: Mutex<FakeState>,
+        cv: Condvar,
+    }
+
+    impl FakeHealerShared {
+        fn wait_until<F: Fn(&FakeState) -> bool>(&self, timeout: Duration, pred: F) -> bool {
+            let mut st = self.state.lock().unwrap();
+            let deadline = Instant::now() + timeout;
+            while !pred(&st) {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(st, deadline.saturating_duration_since(now))
+                    .unwrap();
+                st = next;
+            }
+            true
+        }
+    }
+
+    struct FakeOps(Arc<FakeHealerShared>);
+
+    impl HealerOps for FakeOps {
+        fn active_displays_with_bounds(&mut self) -> Vec<(u32, WindowRect)> {
+            let mut st = self.0.state.lock().unwrap();
+            st.display_calls += 1;
+            let out = st.displays.clone();
+            self.0.cv.notify_all();
+            out
+        }
+
+        fn snapshot_calayerhost_windows(
+            &mut self,
+            _displays: &[(u32, WindowRect)],
+        ) -> BTreeMap<u32, CalayerWindowObservation> {
+            let mut st = self.0.state.lock().unwrap();
+            st.snapshot_calls += 1;
+            let out = st.windows.clone();
+            self.0.cv.notify_all();
+            out
+        }
+
+        fn is_left_mouse_button_down(&mut self) -> bool {
+            self.0.state.lock().unwrap().mouse_down
+        }
+
+        fn heal_calayerhost_windows(&mut self) {
+            let mut st = self.0.state.lock().unwrap();
+            st.full_heal_calls += 1;
+            self.0.cv.notify_all();
+        }
+
+        fn heal_specific_calayerhost_windows(&mut self, targets: &[(i32, u32)]) {
+            let mut st = self.0.state.lock().unwrap();
+            st.targeted_heals.push(targets.to_vec());
+            self.0.cv.notify_all();
+        }
+    }
+
+    let wait_for_idle_waits = |gate: &CompositorHealerGate, min_waits: u64| -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if gate.snapshot_at(Instant::now()).idle_waits >= min_waits {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        false
+    };
+
+    let mut initial_windows = BTreeMap::new();
+    initial_windows.insert(
+        9001,
+        CalayerWindowObservation {
+            pid: 4242,
+            host_display_id: Some(1),
+            rect: WindowRect {
+                x: 100,
+                y: 80,
+                width: 1200,
+                height: 800,
+            },
+        },
+    );
+
+    let shared = Arc::new(FakeHealerShared {
+        state: Mutex::new(FakeState {
+            displays: vec![(
+                1,
+                WindowRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            )],
+            windows: initial_windows,
+            ..Default::default()
+        }),
+        cv: Condvar::new(),
+    });
+
+    let timing = HealerTiming {
+        poll_interval: Duration::from_millis(5),
+        full_heal_debounce: Duration::from_millis(5),
+        full_heal_second_pass: Duration::from_millis(8),
+        targeted_settle: Duration::from_millis(5),
+        targeted_second_pass: Duration::from_millis(8),
+    };
+    let gate = Arc::new(CompositorHealerGate::new(Duration::from_millis(45)));
+    let thread_gate = Arc::clone(&gate);
+    let thread_shared = Arc::clone(&shared);
+    let handle = std::thread::spawn(move || {
+        run_healer_loop_with_ops(thread_gate, timing, FakeOps(thread_shared));
+    });
+
+    // 1. Clean startup parks immediately on Condvar::wait with ZERO OS calls and ZERO heals.
+    assert!(
+        wait_for_idle_waits(&gate, 1),
+        "healer loop must enter idle Condvar::wait on clean startup"
+    );
+    assert!(!gate.schedule_heal_if_active());
+    std::thread::sleep(Duration::from_millis(30));
+    {
+        let st = shared.state.lock().unwrap();
+        assert_eq!(st.display_calls, 0);
+        assert_eq!(st.snapshot_calls, 0);
+        assert_eq!(st.full_heal_calls, 0);
+        assert!(st.targeted_heals.is_empty());
+    }
+
+    // 2. Idle -> Active seeds last_calayer_windows cleanly without nudging the untouched window.
+    let session_guard = gate.acquire_visual_session();
+    assert!(
+        shared.wait_until(Duration::from_secs(2), |st| st.snapshot_calls >= 3),
+        "active visual session should seed baseline and run active polls"
+    );
+    {
+        let st = shared.state.lock().unwrap();
+        assert_eq!(
+            st.full_heal_calls, 0,
+            "idle -> active transition must not fire spurious FullHeal"
+        );
+        assert!(
+            st.targeted_heals.is_empty(),
+            "untouched existing CALayerHost window must not be nudged on idle -> active seed"
+        );
+    }
+
+    // 3. Moving the CALayerHost window while active triggers TargetedHeal for that exact window.
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.windows.get_mut(&9001).unwrap().rect.x = 300;
+    }
+    assert!(
+        shared.wait_until(Duration::from_secs(2), |st| !st.targeted_heals.is_empty()),
+        "moving window during active visual session must trigger TargetedHeal"
+    );
+    assert_eq!(
+        shared.state.lock().unwrap().targeted_heals[0],
+        vec![(4242, 9001)]
+    );
+
+    // 4. Display reconfiguration / explicit schedule while active triggers FullHeal.
+    assert!(gate.schedule_heal_if_active());
+    assert!(
+        shared.wait_until(Duration::from_secs(2), |st| st.full_heal_calls >= 1),
+        "schedule_heal_if_active while active must run FullHeal"
+    );
+
+    // 5. Dropping last visual session enters bounded cooldown, then returns to sleeping idle.
+    let idle_before_disconnect = gate.snapshot_at(Instant::now()).idle_waits;
+    drop(session_guard);
+    assert!(
+        wait_for_idle_waits(&gate, idle_before_disconnect + 1),
+        "healer loop must return to sleeping idle once bounded cooldown expires"
+    );
+    let (disp_at_idle, snap_at_idle, full_at_idle, targeted_at_idle) = {
+        let st = shared.state.lock().unwrap();
+        (
+            st.display_calls,
+            st.snapshot_calls,
+            st.full_heal_calls,
+            st.targeted_heals.len(),
+        )
+    };
+    // Even after 6x poll_interval while idle, ZERO additional OS calls occur.
+    std::thread::sleep(Duration::from_millis(30));
+    {
+        let st = shared.state.lock().unwrap();
+        assert_eq!(st.display_calls, disp_at_idle);
+        assert_eq!(st.snapshot_calls, snap_at_idle);
+        assert_eq!(st.full_heal_calls, full_at_idle);
+        assert_eq!(st.targeted_heals.len(), targeted_at_idle);
+    }
+
+    // 6. Crash-baseline / post-restore bounded cooldown triggers FullHeal and returns to idle.
+    let full_before_crash = shared.state.lock().unwrap().full_heal_calls;
+    let idle_before_crash = gate.snapshot_at(Instant::now()).idle_waits;
+    gate.enter_cooldown_and_schedule_heal();
+    assert!(
+        shared.wait_until(Duration::from_secs(2), |st| st.full_heal_calls
+            > full_before_crash),
+        "bounded post-restore/crash cooldown must trigger FullHeal"
+    );
+    assert!(
+        wait_for_idle_waits(&gate, idle_before_crash + 1),
+        "healer loop must return to sleeping idle after crash-restore cooldown expires"
+    );
+
+    gate.stop();
+    handle.join().expect("healer loop thread should exit cleanly");
+}

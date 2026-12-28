@@ -5,6 +5,17 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.9] - 2026-12-29
+
+### Fixed
+
+- **macOS Idle Accessibility Access Gate (`iwr-macos-compositor-healer`)** (#15):
+  - Gated the macOS `CALayerHost` compositor healer thread on active authenticated remote visual sessions (`Control` / `View`) or a bounded `10s` post-disconnect / post-restore / post-crash-recovery cooldown window via `CompositorHealerGate` and RAII `VisualSessionHealerGuard`.
+  - Clean startup now initializes at generation `0` with zero startup `FullHeal`, blocks indefinitely on `Condvar::wait` while idle with zero `750ms` polling, zero `CGWindowListCopyWindowInfo` queries, and zero `AXUIElement*` calls, and treats idle `on_display_reconfigured` callbacks as strict no-ops.
+  - Transitioning from idle to active cleanly seeds `last_calayer_windows` without spuriously nudging untouched existing windows, while connection-level `SessionRecordDropGuard` guarantees abrupt disconnects, cancellations, or panics cannot leave a stuck active session count.
+- **Desktop Shortcut-Grab Idle Teardown** (#15):
+  - Stopped `shortcut_grab` in `reconcile_shortcut_grab` once zero Viewer windows remain open so no idle macOS `CGEventTap` (`kCGHIDEventTap`) or Windows `WH_KEYBOARD_LL` hook lingers after closing all Viewer windows.
+
 ## [3.1.8] - 2026-12-25
 
 ### Fixed
@@ -159,6 +170,7 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.9]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.9
 [3.1.8]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.8
 [3.1.7]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.7
 [3.1.6]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.6
