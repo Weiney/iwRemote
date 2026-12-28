@@ -482,6 +482,118 @@ fn normalize_alt_addrs(raw: Option<Vec<String>>, primary: &str) -> Option<Vec<St
     }
 }
 
+struct DeviceFields<'a> {
+    addr: &'a mut String,
+    alts: &'a mut Option<Vec<String>>,
+    fp: &'a mut Option<String>,
+    mac: &'a mut Option<String>,
+}
+
+trait SavedDevice {
+    fn fields(&mut self) -> DeviceFields<'_>;
+    fn absorb(&mut self, other: Self);
+}
+
+impl SavedDevice for RecentEntry {
+    fn fields(&mut self) -> DeviceFields<'_> {
+        DeviceFields {
+            addr: &mut self.addr,
+            alts: &mut self.alt_addrs,
+            fp: &mut self.fingerprint,
+            mac: &mut self.mac,
+        }
+    }
+
+    fn absorb(&mut self, mut other: Self) {
+        self.fields().merge(other.fields());
+    }
+}
+
+impl SavedDevice for AddressBookEntry {
+    fn fields(&mut self) -> DeviceFields<'_> {
+        DeviceFields {
+            addr: &mut self.addr,
+            alts: &mut self.alt_addrs,
+            fp: &mut self.fingerprint,
+            mac: &mut self.mac,
+        }
+    }
+
+    fn absorb(&mut self, mut other: Self) {
+        self.fields().merge(other.fields());
+        self.platform = self.platform.or(other.platform);
+        self.note = self.note.take().or(other.note);
+        if self.alias.is_empty() {
+            self.alias = other.alias;
+        }
+    }
+}
+
+impl DeviceFields<'_> {
+    fn normalize(&mut self) {
+        if let Some(addr) = normalize_host_addr(self.addr, DEFAULT_DIRECT_PORT) {
+            *self.addr = addr;
+        }
+        *self.alts = normalize_alt_addrs(self.alts.take(), self.addr);
+        *self.fp = normalize_opt_fingerprint(self.fp.as_deref());
+        *self.mac = self.mac.as_deref().and_then(iwr_lan::normalize_mac_addr);
+    }
+
+    fn matches(&self, other: &DeviceFields<'_>) -> bool {
+        if self.fp.is_some() && other.fp.is_some() {
+            return self.fp == other.fp;
+        }
+        std::iter::once(&*other.addr).chain(other.alts.iter().flatten()).any(|a| {
+            a == self.addr || self.alts.as_ref().is_some_and(|alts| alts.contains(a))
+        })
+    }
+
+    fn merge(self, other: DeviceFields<'_>) {
+        if self.fp.is_none() {
+            *self.fp = other.fp.take();
+        }
+        if self.mac.is_none() {
+            *self.mac = other.mac.take();
+        }
+        let alts = self.alts.get_or_insert_with(Vec::new);
+        alts.push(std::mem::take(other.addr));
+        alts.extend(other.alts.take().into_iter().flatten());
+        *self.alts = normalize_alt_addrs(self.alts.take(), self.addr);
+    }
+
+    fn sync(self, peer: &iwr_lan::LanPeer, recent: bool) {
+        if let Some(mac) = peer.mac.as_deref().and_then(iwr_lan::normalize_mac_addr) {
+            *self.mac = Some(mac);
+        }
+        let Some(primary) = peer.addrs.first() else { return };
+        if recent && iwr_lan::is_unmatched_private_neighbor(self.addr, &peer.addrs) {
+            self.addr.clone_from(primary);
+        }
+        let mut alts = self.alts.take().unwrap_or_default();
+        alts.retain(|a| !iwr_lan::is_unmatched_private_neighbor(a, &peer.addrs));
+        alts.extend_from_slice(&peer.addrs);
+        *self.alts = normalize_alt_addrs(Some(alts), self.addr);
+    }
+}
+
+// Re-evaluate overlap after every merge: a newly learned fingerprint must
+// block conflicting records, even when an unpinned row bridged both NICs.
+fn coalesce<T: SavedDevice>(rows: &mut Vec<T>) {
+    for index in 0..rows.len() {
+        if index >= rows.len() {
+            break;
+        }
+        while let Some(offset) = {
+            let (head, tail) = rows.split_at_mut(index + 1);
+            let current = head[index].fields();
+            tail.iter_mut().position(|r| current.matches(&r.fields()))
+        } {
+            let other = rows.remove(index + 1 + offset);
+            rows[index].absorb(other);
+        }
+    }
+}
+
 fn generate_client_id_hex16() -> String {
     let mut bytes = [0u8; 8];
     OsRng.fill_bytes(&mut bytes);
@@ -995,7 +1107,18 @@ impl DesktopStore {
 
         // 3. Load or initialize library.json
         let library = match read_json_with_recovery::<LibraryData>(&library_path, false)? {
-            Some(lib) => lib,
+            Some(mut lib) => {
+                for r in &mut lib.recents {
+                    r.fields().normalize();
+                }
+                for b in &mut lib.address_book {
+                    b.fields().normalize();
+                }
+                lib.recents.sort_by_key(|r| std::cmp::Reverse(r.last_connected));
+                coalesce(&mut lib.recents);
+                coalesce(&mut lib.address_book);
+                lib
+            },
             None => {
                 let empty = LibraryData::default();
                 write_atomic_json(&library_path, &empty)?;
@@ -1473,66 +1596,22 @@ impl DesktopStore {
         list
     }
 
-    pub fn add_recent(&self, entry: RecentEntry) -> io::Result<()> {
-        let norm_addr = normalize_host_addr(&entry.addr, DEFAULT_DIRECT_PORT)
-            .unwrap_or_else(|| entry.addr.trim().to_string());
-        if norm_addr.is_empty() {
+    pub fn add_recent(&self, mut entry: RecentEntry) -> io::Result<()> {
+        if entry.addr.trim().is_empty() {
             return Ok(());
         }
-        let norm_fp = normalize_opt_fingerprint(entry.fingerprint.as_deref());
-        let norm_alts = normalize_alt_addrs(entry.alt_addrs, &norm_addr);
-        let explicit_mac = entry.mac.as_deref().and_then(iwr_lan::normalize_mac_addr);
-        let clean_name = sanitize_device_name(&entry.name).unwrap_or_else(|| norm_addr.clone());
-
+        entry.fields().normalize();
+        entry.name = sanitize_device_name(&entry.name).unwrap_or_else(|| entry.addr.clone());
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let preserved_mac = if explicit_mac.is_some() {
-            explicit_mac
-        } else {
-            let from_recent = guard.library.recents.iter().find_map(|r| {
-                let fp_matches = norm_fp
-                    .as_deref()
-                    .is_some_and(|fp| r.fingerprint.as_deref() == Some(fp));
-                let addr_matches = r.addr == norm_addr
-                    && (norm_fp.is_none()
-                        || r.fingerprint.is_none()
-                        || r.fingerprint == norm_fp);
-                if fp_matches || addr_matches {
-                    r.mac.clone()
-                } else {
-                    None
-                }
-            });
-            from_recent.or_else(|| {
-                norm_fp.as_deref().and_then(|fp| {
-                    guard
-                        .library
-                        .address_book
-                        .iter()
-                        .find(|b| b.fingerprint.as_deref() == Some(fp))
-                        .and_then(|b| b.mac.clone())
-                })
-            })
-        };
-
-        let normalized = RecentEntry {
-            addr: norm_addr.clone(),
-            alt_addrs: norm_alts,
-            fingerprint: norm_fp.clone(),
-            mac: preserved_mac,
-            name: clean_name,
-            platform: entry.platform,
-            last_connected: entry.last_connected,
-        };
-
         let mut next_library = guard.library.clone();
-        next_library.recents.retain(|r| {
-            let same_addr = r.addr == norm_addr;
-            let same_fp = norm_fp
-                .as_deref()
-                .is_some_and(|fp| r.fingerprint.as_deref() == Some(fp));
-            !same_addr && !same_fp
-        });
-        next_library.recents.push(normalized);
+        next_library.recents.insert(0, entry);
+        coalesce(&mut next_library.recents);
+        let recent = &mut next_library.recents[0];
+        if recent.mac.is_none() && recent.fingerprint.is_some() {
+            recent.mac = next_library.address_book.iter()
+                .find(|b| b.fingerprint == recent.fingerprint)
+                .and_then(|b| b.mac.clone());
+        }
         next_library
             .recents
             .sort_by_key(|a| std::cmp::Reverse(a.last_connected));
@@ -1573,47 +1652,50 @@ impl DesktopStore {
         guard.library.address_book.clone()
     }
 
-    pub fn upsert_address_book(&self, entry: AddressBookEntry) -> io::Result<()> {
-        let clean_id = entry.id.trim().to_string();
-        let clean_alias = entry.alias.trim().to_string();
-        if clean_id.is_empty() || clean_alias.is_empty() {
+    pub fn upsert_address_book(&self, mut entry: AddressBookEntry) -> io::Result<()> {
+        entry.id = entry.id.trim().to_string();
+        entry.alias = entry.alias.trim().to_string();
+        if entry.id.is_empty() || entry.addr.trim().is_empty() {
             return Ok(());
         }
-        let norm_addr = normalize_host_addr(&entry.addr, DEFAULT_DIRECT_PORT)
-            .unwrap_or_else(|| entry.addr.trim().to_string());
-        if norm_addr.is_empty() {
-            return Ok(());
-        }
-        let norm_fp = normalize_opt_fingerprint(entry.fingerprint.as_deref());
-        let norm_alts = normalize_alt_addrs(entry.alt_addrs, &norm_addr);
-        let norm_mac = entry.mac.as_deref().and_then(iwr_lan::normalize_mac_addr);
-        let clean_note = entry
+        entry.fields().normalize();
+        entry.note = entry
             .note
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty());
-
-        let normalized = AddressBookEntry {
-            id: clean_id.clone(),
-            addr: norm_addr,
-            alt_addrs: norm_alts,
-            fingerprint: norm_fp,
-            mac: norm_mac,
-            alias: clean_alias,
-            platform: entry.platform,
-            note: clean_note,
-        };
-
+        let edited_mac = entry.mac.clone();
+        let edited_note = entry.note.clone();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut next_library = guard.library.clone();
-        if let Some(existing) = next_library
-            .address_book
-            .iter_mut()
-            .find(|b| b.id == clean_id)
-        {
-            *existing = normalized;
-        } else {
-            next_library.address_book.push(normalized);
+        let book = &mut next_library.address_book;
+        let by_id = book.iter().position(|b| b.id == entry.id);
+        let index = by_id.or_else(|| {
+            book.iter().position(|b| entry.fingerprint.is_some() && entry.fingerprint == b.fingerprint)
+        }).or_else(|| book.iter_mut().position(|b| entry.fields().matches(&b.fields())));
+        if let Some(i) = index {
+            let mut existing = book.remove(i);
+            if by_id.is_none() {
+                entry.id.clone_from(&existing.id);
+                if !existing.alias.is_empty() {
+                    entry.alias.clone_from(&existing.alias);
+                }
+                entry.note = existing.note.take().or(entry.note);
+            }
+            if entry.fields().matches(&existing.fields()) {
+                entry.absorb(existing);
+            }
         }
+        if entry.alias.is_empty() {
+            return Ok(());
+        }
+        book.insert(0, entry);
+        coalesce(book);
+        let mut merged = book.remove(0);
+        if by_id.is_some() {
+            merged.mac = edited_mac;
+            merged.note = edited_note;
+        }
+        book.insert(index.unwrap_or(book.len()).min(book.len()), merged);
         write_atomic_json(&self.library_path, &next_library)?;
         guard.library = next_library;
         Ok(())
@@ -1629,52 +1711,33 @@ impl DesktopStore {
         Ok(())
     }
 
-    pub fn merge_discovered_peer_macs(
+    pub fn merge_discovered_peers(
         &self,
         peers: &[iwr_lan::LanPeer],
     ) -> io::Result<(bool, bool)> {
-        let mut mac_by_fp: BTreeMap<String, String> = BTreeMap::new();
-        for peer in peers {
-            let Some(fp) = normalize_opt_fingerprint(Some(&peer.fingerprint)) else {
-                continue;
-            };
-            let Some(mac) = peer.mac.as_deref().and_then(iwr_lan::normalize_mac_addr) else {
-                continue;
-            };
-            mac_by_fp.insert(fp, mac);
-        }
-        if mac_by_fp.is_empty() {
+        let by_fp: BTreeMap<_, _> = peers.iter().filter_map(|p| {
+            normalize_opt_fingerprint(Some(&p.fingerprint)).map(|fp| (fp, p))
+        }).collect();
+        if by_fp.is_empty() {
             return Ok((false, false));
         }
-
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut next_library = guard.library.clone();
-        let mut recents_changed = false;
-        let mut book_changed = false;
-
         for recent in &mut next_library.recents {
-            if let Some(fp) = recent.fingerprint.as_deref() {
-                if let Some(mac) = mac_by_fp.get(fp) {
-                    if recent.mac.as_deref() != Some(mac.as_str()) {
-                        recent.mac = Some(mac.clone());
-                        recents_changed = true;
-                    }
-                }
+            if let Some(peer) = recent.fingerprint.as_ref().and_then(|fp| by_fp.get(fp)) {
+                recent.fields().sync(peer, true);
             }
         }
-
         for entry in &mut next_library.address_book {
-            if let Some(fp) = entry.fingerprint.as_deref() {
-                if let Some(mac) = mac_by_fp.get(fp) {
-                    if entry.mac.as_deref() != Some(mac.as_str()) {
-                        entry.mac = Some(mac.clone());
-                        book_changed = true;
-                    }
-                }
+            if let Some(peer) = entry.fingerprint.as_ref().and_then(|fp| by_fp.get(fp)) {
+                entry.fields().sync(peer, false);
             }
         }
-
+        let recents_changed = next_library.recents != guard.library.recents;
+        let book_changed = next_library.address_book != guard.library.address_book;
         if recents_changed || book_changed {
+            coalesce(&mut next_library.recents);
+            coalesce(&mut next_library.address_book);
             write_atomic_json(&self.library_path, &next_library)?;
             guard.library = next_library;
         }
@@ -2632,6 +2695,91 @@ mod tests {
     }
 
     #[test]
+    fn library_coalesces_legacy_rows_and_promotes_the_connected_nic() {
+        let dir = temp_test_dir("dual-nic");
+        let fp = "a".repeat(16);
+        let gateway = "192.168.1.1:21120";
+        let a = "192.168.1.30:21120";
+        let b = "10.0.0.30:21120";
+        let recent = RecentEntry {
+            addr: gateway.into(), alt_addrs: Some(vec![a.into()]),
+            fingerprint: Some(fp.to_uppercase()), mac: None, name: "Host".into(),
+            platform: Platform::Linux, last_connected: 2,
+        };
+        let bookmark = AddressBookEntry {
+            id: "first".into(), alias: "Saved".into(), note: Some("Keep".into()),
+            addr: a.into(), alt_addrs: None, fingerprint: Some(fp.clone()), mac: None, platform: None,
+        };
+        let legacy = LibraryData {
+            recents: vec![RecentEntry { addr: a.into(), fingerprint: None, last_connected: 1, ..recent.clone() }, recent.clone()],
+            address_book: vec![bookmark.clone(), AddressBookEntry { id: "second".into(), addr: b.into(), ..bookmark.clone() }],
+        };
+        fs::create_dir_all(&dir).unwrap();
+        write_atomic_json(&dir.join("library.json"), &legacy).unwrap();
+        let store = DesktopStore::open(&dir).unwrap();
+        assert_eq!(store.list_recents().len(), 1);
+        assert_eq!(store.list_address_book().len(), 1);
+        let peer = iwr_lan::LanPeer {
+            fingerprint: fp.clone(), name: "Host".into(), platform: Platform::Linux,
+            port: 21120, addrs: vec![a.into(), b.into()], mac: None, last_seen_ms: 1,
+        };
+        store.merge_discovered_peers(&[peer]).unwrap();
+        assert_eq!(store.list_recents()[0].addr, a);
+        store.add_recent(RecentEntry { addr: b.into(), fingerprint: None, alt_addrs: None, ..recent }).unwrap();
+        store.upsert_address_book(AddressBookEntry {
+            id: "third".into(), alias: "Broadcast".into(), addr: b.into(), fingerprint: None, note: None, ..bookmark
+        }).unwrap();
+        let reopened = DesktopStore::open(&dir).unwrap();
+        let rows = reopened.list_recents();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].addr, b);
+        assert_eq!(rows[0].alt_addrs, Some(vec![a.into()]));
+        assert_eq!(rows[0].fingerprint.as_ref(), Some(&fp));
+        let book = reopened.list_address_book();
+        assert_eq!(book.len(), 1);
+        assert_eq!(book[0].id, "first");
+        assert_eq!(book[0].alias, "Saved");
+        assert_eq!(book[0].note.as_deref(), Some("Keep"));
+        assert_eq!(book[0].alt_addrs, Some(vec![a.into()]));
+        assert_eq!(book[0].fingerprint.as_ref(), Some(&fp));
+
+        // Editing an existing bookmark by id preserves explicit clearing of mac and note.
+        reopened
+            .upsert_address_book(AddressBookEntry {
+                id: "first".into(),
+                alias: "WithMac".into(),
+                note: Some("HasNote".into()),
+                addr: b.into(),
+                alt_addrs: None,
+                fingerprint: Some(fp.clone()),
+                mac: Some("aa:bb:cc:dd:ee:ff".into()),
+                platform: None,
+            })
+            .unwrap();
+        let with_mac = reopened.list_address_book();
+        assert_eq!(with_mac[0].mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(with_mac[0].note.as_deref(), Some("HasNote"));
+        reopened
+            .upsert_address_book(AddressBookEntry {
+                id: "first".into(),
+                alias: "Cleared".into(),
+                note: None,
+                addr: b.into(),
+                alt_addrs: None,
+                fingerprint: Some(fp.clone()),
+                mac: None,
+                platform: None,
+            })
+            .unwrap();
+        let cleared = reopened.list_address_book();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].alias, "Cleared");
+        assert_eq!(cleared[0].mac, None);
+        assert_eq!(cleared[0].note, None);
+        assert_eq!(cleared[0].alt_addrs, Some(vec![a.into()]));
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
     fn merge_discovered_peer_macs_auto_learns_by_fingerprint_and_persists() {
         let dir = temp_test_dir("wol-mac-merge");
         let store = DesktopStore::open(&dir).expect("open store");
@@ -2682,13 +2830,13 @@ mod tests {
         ];
 
         let (recents_changed, book_changed) =
-            store.merge_discovered_peer_macs(&peers).expect("merge macs");
+            store.merge_discovered_peers(&peers).expect("merge macs");
         assert!(recents_changed);
         assert!(book_changed);
 
         // Second merge with identical MAC is an idempotent no-op.
         let (recents_changed2, book_changed2) = store
-            .merge_discovered_peer_macs(&peers)
+            .merge_discovered_peers(&peers)
             .expect("idempotent merge");
         assert!(!recents_changed2);
         assert!(!book_changed2);

@@ -334,7 +334,7 @@ export function createCapacitorAdapter(opts: CapacitorAdapterOptions): BrowserAd
           );
           const rawPeers = Array.isArray(res?.peers) ? res.peers : [];
           const now = Date.now();
-          const out: LanPeer[] = [];
+          const out: (LanPeer & { hostAddrs?: string[]; senders?: string[] })[] = [];
           for (const item of rawPeers) {
             if (!item || typeof item !== "object") continue;
             const r = item as Record<string, unknown>;
@@ -357,7 +357,9 @@ export function createCapacitorAdapter(opts: CapacitorAdapterOptions): BrowserAd
                 : "macos";
             const mac = normalizeMacAddr(r.mac);
             out.push({
-              fingerprint: r.fingerprint.toLowerCase(),
+              fingerprint: r.fingerprint.trim().toLowerCase(),
+              ...(Array.isArray(r.hostAddrs) ? { hostAddrs: r.hostAddrs } : {}),
+              ...(Array.isArray(r.senders) ? { senders: r.senders } : {}),
               name: r.name.trim(),
               platform: peerPlatform,
               port,

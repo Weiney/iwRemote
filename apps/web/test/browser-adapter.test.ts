@@ -50,6 +50,71 @@ afterEach(() => {
 });
 
 describe("createBrowserAdapter (Serverless Direct P2P)", () => {
+  it("heals legacy overlaps, merges alternate NICs and keeps conflicting identities separate", async () => {
+    const { adapter, storage } = setup();
+    const a = "192.0.2.20:21120";
+    const b = "198.51.100.20:21120";
+    const c = "10.0.0.20:21120";
+    const fingerprint = "a".repeat(16);
+    const recent = { addr: a, name: "Host", platform: "linux" as const, lastConnected: 2, altAddrs: [b] };
+    const saved = { id: "first", alias: "Saved", addr: a, note: "Keep", fingerprint };
+    storage.data.set(STORAGE_KEYS.recents, JSON.stringify([
+      { ...recent, addr: b, fingerprint: fingerprint.toUpperCase(), lastConnected: 1 }, recent,
+    ]));
+    storage.data.set(STORAGE_KEYS.addressBook, JSON.stringify([saved, { ...saved, id: "second", addr: b }]));
+    expect(await adapter.listRecents()).toEqual([{ ...recent, fingerprint }]);
+    expect(await adapter.listAddressBook()).toEqual([{ ...saved, altAddrs: [b] }]);
+    await adapter.addRecent({ ...recent, addr: c, altAddrs: [b, c, b] });
+    await adapter.upsertAddressBook({ id: "new", addr: c, altAddrs: [b], alias: "Broadcast" });
+    expect(await adapter.listRecents()).toEqual([{ ...recent, addr: c, fingerprint, altAddrs: [b, a] }]);
+    expect(await adapter.listAddressBook()).toEqual([{ ...saved, addr: c, altAddrs: [b, a] }]);
+    await adapter.upsertAddressBook({ ...saved, addr: c, alias: "Edited", note: "Updated", mac: "aa:bb:cc:dd:ee:ff" });
+    expect((await adapter.listAddressBook())[0]).toMatchObject({ alias: "Edited", note: "Updated", mac: "AA:BB:CC:DD:EE:FF" });
+    // Explicitly clearing mac and note on edit-by-id must not resurrect old values
+    await adapter.upsertAddressBook({ id: saved.id, addr: c, alias: "Cleared", fingerprint });
+    const cleared = (await adapter.listAddressBook())[0]!;
+    expect(cleared.alias).toBe("Cleared");
+    expect(cleared.mac).toBeUndefined();
+    expect(cleared.note).toBeUndefined();
+    expect(cleared.altAddrs).toEqual([b, a]);
+    await adapter.addRecent({ ...recent, addr: c, fingerprint: "b".repeat(16) });
+    expect(await adapter.listRecents()).toHaveLength(2);
+  });
+
+  it("reorders only observed host NICs and repairs gateway history even without a MAC", async () => {
+    const { adapter } = setup({ kind: "mobile" });
+    const a = "192.168.1.20:21120";
+    const b = "10.0.0.20:21120";
+    const gateway = "192.168.1.1:21120";
+    const nat = "198.51.100.8:21120";
+    const fingerprint = "a".repeat(16);
+    await adapter.addRecent({ addr: gateway, fingerprint, name: "Host", platform: "linux", lastConnected: 1 });
+    await adapter.upsertAddressBook({ id: "saved", alias: "Saved", addr: a, altAddrs: [gateway, nat], fingerprint });
+    let hosts: string[] = [];
+    let sender = gateway;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => ({
+      ok: String(url) === "http://" + sender + "/iwr-beacon",
+      json: async () => ({ t: "iwr-beacon", name: "Host", platform: "linux", port: 21120, fingerprint, addrs: hosts }),
+    }) as Response);
+    const probe = async (addr: string) => {
+      sender = addr;
+      await adapter.probeLanPeers!();
+      return (await adapter.listLanPeers!())[0]?.addrs;
+    };
+    try {
+      expect(await probe(gateway)).toEqual([gateway]);
+      hosts = [a, b, "192.168.1.20"];
+      expect(await probe(gateway)).toEqual([a, b]);
+      expect((await adapter.listRecents())[0]).toMatchObject({ addr: a, altAddrs: [b] });
+      expect((await adapter.listAddressBook())[0]?.altAddrs).toEqual([nat, b]);
+      expect(await probe(b)).toEqual([b, a]);
+      expect(await probe(a)).toEqual([a, b]);
+      expect(await probe(b)).toEqual([a, b]);
+      expect(await probe(nat)).toEqual([a, b, nat]);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
   it("generates and persists stable client identity across reloads", async () => {
     const { storage, adapter } = setup();
     await adapter.ready;

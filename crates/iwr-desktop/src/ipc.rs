@@ -635,7 +635,7 @@ impl IpcRouter {
                         match msg {
                             Ok(peers) => {
                                 let Some(router) = weak.upgrade() else { break };
-                                router.sync_discovered_peer_macs(&peers);
+                                router.sync_discovered_peers(&peers);
                                 let dtos: Vec<LanPeerDto> = peers.into_iter().map(LanPeerDto::from).collect();
                                 if let Ok(val) = serde_json::to_value(dtos) {
                                     router.emit_event("lan:peers", val);
@@ -1082,8 +1082,8 @@ impl IpcRouter {
         sync_lan_scan_context_to_handle(&self.lan, &self.store);
     }
 
-    fn sync_discovered_peer_macs(&self, peers: &[iwr_lan::LanPeer]) {
-        if let Ok((recents_changed, book_changed)) = self.store.merge_discovered_peer_macs(peers) {
+    fn sync_discovered_peers(&self, peers: &[iwr_lan::LanPeer]) {
+        if let Ok((recents_changed, book_changed)) = self.store.merge_discovered_peers(peers) {
             if recents_changed {
                 if let Ok(val) = serde_json::to_value(self.store.list_recents()) {
                     self.emit_event("library:recents-changed", val);
@@ -1529,7 +1529,7 @@ impl IpcRouter {
             // --- LAN Discovery & Wake-on-LAN ---------------------------------
             "lan.list" => {
                 let raw_peers = self.lan.peers();
-                self.sync_discovered_peer_macs(&raw_peers);
+                self.sync_discovered_peers(&raw_peers);
                 let peers: Vec<LanPeerDto> =
                     raw_peers.into_iter().map(LanPeerDto::from).collect();
                 serde_json::to_value(peers).map_err(|e| e.to_string())

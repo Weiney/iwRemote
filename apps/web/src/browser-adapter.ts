@@ -5,6 +5,10 @@
 import {
   DEFAULT_DIRECT_PORT,
   defaultSettings,
+  coalesceDevices,
+  deviceAddresses,
+  findDevice,
+  normalizeFingerprint,
   fileSourceFromBlob,
   fromBase64,
   isFingerprint,
@@ -66,9 +70,11 @@ const BEACON_TIMEOUT_MS = 1_200;
 const BEACON_CONCURRENCY = 16;
 const VALID_PLATFORMS = new Set<Platform>(["windows", "macos", "linux", "ios", "android", "web"]);
 
+type BeaconObservation = LanPeer & { hostAddrs?: string[]; senders?: string[] };
+
 export interface NativeLanDiscoveryHook {
-  probe(candidateAddrs: string[]): Promise<LanPeer[]>;
-  subscribe?(cb: (peers: LanPeer[]) => void): Unsubscribe;
+  probe(candidateAddrs: string[]): Promise<BeaconObservation[]>;
+  subscribe?(cb: (peers: BeaconObservation[]) => void): Unsubscribe;
 }
 
 export interface BrowserAdapterOptions {
@@ -281,7 +287,45 @@ function isRfc1918Ipv4(host: string): boolean {
   );
 }
 
-function parseBeaconJson(raw: unknown, respondingAddr: string): LanPeer | null {
+function normalizedDeviceFields(addr: string, rawAlts: unknown, rawFp: unknown) {
+  const fingerprint = normalizeFingerprint(rawFp);
+  const altAddrs = Array.isArray(rawAlts) ? deviceAddresses({ addr, altAddrs: rawAlts }).slice(1) : [];
+  return {
+    ...(fingerprint ? { fingerprint } : {}),
+    ...(altAddrs.length ? { altAddrs } : {}),
+  };
+}
+function privateSubnet(addr: string): string | undefined {
+  const host = addr.split(":", 1)[0]!;
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host) || !isRfc1918Ipv4(host)) return undefined;
+  return host.slice(0, host.lastIndexOf("."));
+}
+
+const isLoopbackHostAddr = (addr: string): boolean => /^(?:127\.|localhost:|\[::1\]:)/i.test(addr);
+
+function resolveBeacon(hosts: string[], senders: Iterable<string>): string[] {
+  const seen = new Set(senders);
+  const addrs = hosts.filter((a) => seen.has(a));
+  for (const a of hosts) if (!seen.has(a)) addrs.push(a);
+  const subnets = new Set(hosts.map(privateSubnet));
+  for (const addr of seen) {
+    if (hosts.length > 0 && isLoopbackHostAddr(addr)) continue;
+    const subnet = privateSubnet(addr);
+    if (!hosts.includes(addr) && !(subnet && subnets.has(subnet))) addrs.push(addr);
+  }
+  return addrs;
+}
+
+function beaconHosts(raw: readonly unknown[], port: number): string[] {
+  const hosts = new Set<string>();
+  for (const addr of raw) {
+    const norm = typeof addr === "string" && normalizeHostAddr(addr, port);
+    if (norm && !isLoopbackHostAddr(norm)) hosts.add(norm);
+  }
+  return [...hosts];
+}
+
+function parseBeaconJson(raw: unknown, respondingAddr: string): BeaconObservation | null {
   if (!isObj(raw) || raw.t !== "iwr-beacon") return null;
   if (!isFingerprint(raw.fingerprint)) return null;
   if (typeof raw.name !== "string" || !raw.name.trim()) return null;
@@ -295,18 +339,16 @@ function parseBeaconJson(raw: unknown, respondingAddr: string): LanPeer | null {
   if (!Array.isArray(raw.addrs)) return null;
 
   const normalizedResponding = normalizeHostAddr(respondingAddr, raw.port);
-  const addrs: string[] = [];
-  if (normalizedResponding) addrs.push(normalizedResponding);
-  for (const a of raw.addrs) {
-    if (typeof a !== "string") continue;
-    const norm = normalizeHostAddr(a, raw.port);
-    if (norm && !addrs.includes(norm)) addrs.push(norm);
-  }
+  const hostAddrs = beaconHosts(raw.addrs, raw.port);
+  const senders = normalizedResponding ? [normalizedResponding] : [];
+  const addrs = resolveBeacon(hostAddrs, senders);
   if (addrs.length === 0) return null;
 
   const mac = normalizeMacAddr(raw.mac);
   return {
-    fingerprint: raw.fingerprint.toLowerCase(),
+    fingerprint: raw.fingerprint.trim().toLowerCase(),
+    hostAddrs,
+    senders,
     name: raw.name.slice(0, 256),
     platform: plat,
     port: raw.port,
@@ -316,7 +358,7 @@ function parseBeaconJson(raw: unknown, respondingAddr: string): LanPeer | null {
   };
 }
 
-async function fetchBeacon(addr: string): Promise<LanPeer | null> {
+async function fetchBeacon(addr: string): Promise<BeaconObservation | null> {
   if (typeof fetch !== "function") return null;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), BEACON_TIMEOUT_MS) : null;
@@ -399,6 +441,7 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
   const recentsTopic = new Topic<RecentEntry[]>();
   const addressBookTopic = new Topic<AddressBookEntry[]>();
   const lanPeersMap = new Map<string, LanPeer>();
+  const observations = new Map<string, Map<string, number>>();
   let lanSubscriberCount = 0;
   let lanPollTimer: ReturnType<typeof setInterval> | null = null;
   let nativeLanUnsub: Unsubscribe | null = null;
@@ -506,26 +549,17 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
       const mac = normalizeMacAddr(item.mac);
       out.push({
         addr: norm,
-        ...(Array.isArray(item.altAddrs)
-          ? {
-              altAddrs: item.altAddrs
-                .filter((a): a is string => typeof a === "string")
-                .map((a) => normalizeHostAddr(a, DEFAULT_DIRECT_PORT))
-                .filter((a): a is string => Boolean(a)),
-            }
-          : {}),
-        ...(isFingerprint(item.fingerprint) ? { fingerprint: item.fingerprint.toLowerCase() } : {}),
+        ...normalizedDeviceFields(norm, item.altAddrs, item.fingerprint),
         ...(mac ? { mac } : {}),
         name: typeof item.name === "string" && item.name ? item.name : norm,
         platform: (typeof item.platform === "string" ? item.platform : "windows") as Platform,
         lastConnected: typeof item.lastConnected === "number" ? item.lastConnected : 0,
       });
     }
-    return out;
+    return coalesceDevices(out.sort((a, b) => b.lastConnected - a.lastConnected)).slice(0, MAX_RECENTS);
   };
 
-  const listRecents = async (): Promise<RecentEntry[]> =>
-    (await parseStoredRecents()).sort((a, b) => b.lastConnected - a.lastConnected);
+  const listRecents = parseStoredRecents;
 
   const listAddressBook = async (): Promise<AddressBookEntry[]> => {
     const v = await readJson(STORAGE_KEYS.addressBook);
@@ -539,22 +573,14 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
       out.push({
         id: item.id,
         addr: norm,
-        ...(Array.isArray(item.altAddrs)
-          ? {
-              altAddrs: item.altAddrs
-                .filter((a): a is string => typeof a === "string")
-                .map((a) => normalizeHostAddr(a, DEFAULT_DIRECT_PORT))
-                .filter((a): a is string => Boolean(a)),
-            }
-          : {}),
-        ...(isFingerprint(item.fingerprint) ? { fingerprint: item.fingerprint.toLowerCase() } : {}),
+        ...normalizedDeviceFields(norm, item.altAddrs, item.fingerprint),
         ...(mac ? { mac } : {}),
         alias: item.alias,
         ...(typeof item.platform === "string" ? { platform: item.platform as Platform } : {}),
         ...(typeof item.note === "string" && item.note ? { note: item.note } : {}),
       });
     }
-    return out;
+    return coalesceDevices(out);
   };
 
   const readSavedPasswords = async (): Promise<Record<string, string>> => {
@@ -671,6 +697,7 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
     for (const [fp, peer] of lanPeersMap.entries()) {
       if (now - peer.lastSeen > LAN_PEER_TTL_MS) {
         lanPeersMap.delete(fp);
+        observations.delete(fp);
       }
     }
   };
@@ -682,78 +709,86 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
     );
   };
 
-  const persistLearnedPeerMacs = (learnedByFp: ReadonlyMap<string, string>) => {
-    if (learnedByFp.size === 0 || disposed) return;
-    void enqueueStorageWrite(async () => {
+  const syncDiscoveredPeers = async (learned: ReadonlyMap<string, LanPeer>) => {
+    if (!learned.size || disposed) return;
+    await enqueueStorageWrite(async () => {
       if (disposed) return;
-      const [recents, book] = await Promise.all([parseStoredRecents(), listAddressBook()]);
-      let recentsChanged = false;
-      let bookChanged = false;
-
-      const nextRecents = recents.map((r) => {
-        const learned = r.fingerprint ? learnedByFp.get(r.fingerprint.toLowerCase()) : undefined;
-        if (!learned || r.mac === learned) return r;
-        recentsChanged = true;
-        return { ...r, mac: learned };
-      });
-      const nextBook = book.map((b) => {
-        const learned = b.fingerprint ? learnedByFp.get(b.fingerprint.toLowerCase()) : undefined;
-        if (!learned || b.mac === learned) return b;
-        bookChanged = true;
-        return { ...b, mac: learned };
-      });
-
-      if (recentsChanged) {
-        nextRecents.sort((a, b) => b.lastConnected - a.lastConnected);
-        await writeJson(STORAGE_KEYS.recents, nextRecents.slice(0, MAX_RECENTS));
-        if (!disposed) recentsTopic.emit(await listRecents());
+      const [recents, book] = await Promise.all([listRecents(), listAddressBook()]);
+      const sync = (rows: (RecentEntry | AddressBookEntry)[]) => {
+        let changed = false;
+        for (const row of rows) {
+          const peer = row.fingerprint && learned.get(row.fingerprint);
+          if (!peer) continue;
+          const stale = (addr: string) => {
+            const subnet = privateSubnet(addr);
+            return subnet && !peer.addrs.includes(addr) && peer.addrs.some((a) => privateSubnet(a) === subnet);
+          };
+          if (peer.mac && peer.mac !== row.mac) {
+            row.mac = peer.mac;
+            changed = true;
+          }
+          if ("lastConnected" in row && stale(row.addr)) {
+            row.addr = peer.addrs[0]!;
+            changed = true;
+          }
+          const alts = deviceAddresses(row, peer).filter((a) => a !== row.addr && !stale(a));
+          if (alts.length !== (row.altAddrs?.length ?? 0) || alts.some((a, i) => a !== row.altAddrs?.[i])) {
+            row.altAddrs = alts.length ? alts : undefined;
+            changed = true;
+          }
+        }
+        return changed;
+      };
+      if (sync(recents)) {
+        const next = coalesceDevices(recents);
+        await writeJson(STORAGE_KEYS.recents, next);
+        if (!disposed) recentsTopic.emit(next);
       }
-      if (bookChanged) {
-        await writeJson(STORAGE_KEYS.addressBook, nextBook);
-        if (!disposed) addressBookTopic.emit(await listAddressBook());
+      if (sync(book)) {
+        const next = coalesceDevices(book);
+        await writeJson(STORAGE_KEYS.addressBook, next);
+        if (!disposed) addressBookTopic.emit(next);
       }
     }).catch(() => {});
   };
 
-  const mergeLanPeers = (incoming: readonly LanPeer[]) => {
+  const mergeLanPeers = (incoming: readonly BeaconObservation[]) => {
     const now = Date.now();
     pruneLanPeers(now);
-    const learnedMacs = new Map<string, string>();
+    const learned = new Map<string, LanPeer>();
     for (const p of incoming) {
-      if (!isFingerprint(p.fingerprint)) continue;
-      const fp = p.fingerprint.toLowerCase();
-      const port = typeof p.port === "number" && Number.isInteger(p.port) ? p.port : DEFAULT_DIRECT_PORT;
+      const fp = normalizeFingerprint(p.fingerprint);
+      if (!fp) continue;
+      const port = Number.isInteger(p.port) ? p.port : DEFAULT_DIRECT_PORT;
       const existing = lanPeersMap.get(fp);
-      const mergedAddrs: string[] = [];
-      for (const raw of p.addrs ?? []) {
-        const norm = normalizeHostAddr(raw, port);
-        if (norm && !mergedAddrs.includes(norm)) mergedAddrs.push(norm);
+      const seen = (existing?.port === port && observations.get(fp)) || new Map<string, number>();
+      for (const [a, when] of seen) if (now - when > LAN_PEER_TTL_MS) seen.delete(a);
+      for (const raw of p.senders ?? []) {
+        const addr = normalizeHostAddr(raw, port);
+        if (addr) seen.set(addr, now);
       }
-      if (existing) {
-        for (const raw of existing.addrs) {
-          const norm = normalizeHostAddr(raw, port);
-          if (norm && !mergedAddrs.includes(norm)) mergedAddrs.push(norm);
-        }
+      const hosts = beaconHosts(p.hostAddrs ?? p.addrs, port);
+      let addrs = resolveBeacon(hosts, seen.keys());
+      if (!addrs.length && p.hostAddrs === undefined && p.senders === undefined) {
+        addrs = deviceAddresses({ addrs: p.addrs.map((a) => normalizeHostAddr(a, port) ?? "") });
       }
-      if (mergedAddrs.length === 0) continue;
+      if (!addrs.length) continue;
       const mac = normalizeMacAddr(p.mac) ?? existing?.mac;
-      if (mac) {
-        learnedMacs.set(fp, mac);
-      }
-      lanPeersMap.set(fp, {
+      const peer = {
         fingerprint: fp,
         name: p.name || existing?.name || fp,
         platform: p.platform,
         port,
-        addrs: mergedAddrs,
+        addrs,
         ...(mac ? { mac } : {}),
         lastSeen: Math.max(existing?.lastSeen ?? 0, p.lastSeen || now),
-      });
+      };
+      observations.set(fp, seen);
+      lanPeersMap.set(fp, peer);
+      learned.set(fp, peer);
     }
     lanPeersTopic.emit(snapshotLanPeers());
-    if (learnedMacs.size > 0) {
-      persistLearnedPeerMacs(learnedMacs);
-    }
+    return syncDiscoveredPeers(learned);
   };
 
   const collectCandidateAddrs = async (): Promise<string[]> => {
@@ -823,7 +858,7 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
           canUseHttpBeaconFetch() ? probeHttpBeacons(candidates) : Promise.resolve([] as LanPeer[]),
         ]);
         if (!disposed) {
-          mergeLanPeers([...nativePeers, ...httpPeers]);
+          await mergeLanPeers([...nativePeers, ...httpPeers]);
         }
       } finally {
         activeProbePromise = null;
@@ -869,7 +904,7 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
       if (lanSubscriberCount === 1 && !disposed) {
         if (opts.nativeLanDiscovery?.subscribe && !nativeLanUnsub) {
           nativeLanUnsub = opts.nativeLanDiscovery.subscribe((peers) => {
-            if (!disposed) mergeLanPeers(peers);
+            if (!disposed) void mergeLanPeers(peers);
           });
         }
         if (!opts.disableAutoLanPoll) {
@@ -1053,38 +1088,24 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
     listRecents,
     onRecents: (cb) => recentsTopic.on(cb),
     async addRecent(entry) {
-      const norm = normalizeHostAddr(entry.addr, DEFAULT_DIRECT_PORT) ?? entry.addr.trim();
-      if (!norm) return;
-      const trimmedFp = entry.fingerprint?.trim();
-      const normFp = trimmedFp && isFingerprint(trimmedFp) ? trimmedFp.toLowerCase() : undefined;
-      const normAlts = entry.altAddrs
-        ?.map((a) => normalizeHostAddr(a, DEFAULT_DIRECT_PORT))
-        .filter((a): a is string => Boolean(a) && a !== norm);
-      const dedupedAlts = normAlts && normAlts.length > 0 ? [...new Set(normAlts)] : undefined;
-      const explicitMac = normalizeMacAddr(entry.mac);
-      const { fingerprint: _rawFp, altAddrs: _rawAlts, mac: _rawMac, ...rest } = entry;
+      const addr = normalizeHostAddr(entry.addr);
+      if (!addr) return;
+      const { fingerprint, altAddrs, mac, ...rest } = entry;
+      const fields = normalizedDeviceFields(addr, altAddrs, fingerprint);
+      const resolvedMac = normalizeMacAddr(mac);
       const emitted = await enqueueStorageWrite(async () => {
-        const prevList = await parseStoredRecents();
-        const prevMatched = prevList.find(
-          (r) =>
-            (normFp && r.fingerprint === normFp) ||
-            (r.addr === norm && (!normFp || !r.fingerprint || r.fingerprint === normFp)),
-        );
-        const liveMac = normFp ? lanPeersMap.get(normFp)?.mac : undefined;
-        const resolvedMac = explicitMac ?? liveMac ?? prevMatched?.mac;
-        const list = prevList.filter(
-          (r) => r.addr !== norm && (!normFp || r.fingerprint !== normFp),
-        );
-        list.push({
+        const liveMac = resolvedMac ?? (fields.fingerprint ? lanPeersMap.get(fields.fingerprint)?.mac : undefined);
+        const incoming: RecentEntry = {
           ...rest,
-          addr: norm,
-          ...(dedupedAlts ? { altAddrs: dedupedAlts } : {}),
-          ...(normFp ? { fingerprint: normFp } : {}),
-          ...(resolvedMac ? { mac: resolvedMac } : {}),
-        });
+          addr,
+          ...fields,
+          ...(liveMac ? { mac: liveMac } : {}),
+        };
+        const list = coalesceDevices([incoming, ...await listRecents()]);
         list.sort((a, b) => b.lastConnected - a.lastConnected);
-        await writeJson(STORAGE_KEYS.recents, list.slice(0, MAX_RECENTS));
-        return listRecents();
+        const next = list.slice(0, MAX_RECENTS);
+        await writeJson(STORAGE_KEYS.recents, next);
+        return next;
       });
       recentsTopic.emit(emitted);
     },
@@ -1110,27 +1131,51 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
     listAddressBook,
     onAddressBook: (cb) => addressBookTopic.on(cb),
     async upsertAddressBook(entry) {
-      const norm = normalizeHostAddr(entry.addr, DEFAULT_DIRECT_PORT) ?? entry.addr;
-      const trimmedFp = entry.fingerprint?.trim();
-      const normFp = trimmedFp && isFingerprint(trimmedFp) ? trimmedFp.toLowerCase() : undefined;
-      const explicitMac = normalizeMacAddr(entry.mac);
-      const { mac: _rawMac, fingerprint: _rawFp, ...rest } = entry;
+      const addr = normalizeHostAddr(entry.addr);
+      if (!addr || !entry.id.trim()) return;
+      const { fingerprint, altAddrs, mac, note, ...rest } = entry;
+      const fields = normalizedDeviceFields(addr, altAddrs, fingerprint);
+      const explicitMac = normalizeMacAddr(mac);
+      const explicitNote = typeof note === "string" && note.trim() ? note.trim() : undefined;
       const emitted = await enqueueStorageWrite(async () => {
         const list = await listAddressBook();
-        const i = list.findIndex((e) => e.id === entry.id);
-        const hadSavedMac = i >= 0 && Boolean(list[i]?.mac);
-        const liveMac = !hadSavedMac && normFp ? lanPeersMap.get(normFp)?.mac : undefined;
-        const resolvedMac = explicitMac ?? liveMac;
-        const normalizedEntry: AddressBookEntry = {
+        const byId = list.find((e) => e.id === entry.id);
+        const hadSavedMac = Boolean(byId?.mac);
+        const resolvedMac =
+          explicitMac ?? (!hadSavedMac && fields.fingerprint ? lanPeersMap.get(fields.fingerprint)?.mac : undefined);
+        const incoming: AddressBookEntry = {
           ...rest,
-          addr: norm,
-          ...(normFp ? { fingerprint: normFp } : {}),
+          addr,
+          ...fields,
           ...(resolvedMac ? { mac: resolvedMac } : {}),
+          ...(explicitNote ? { note: explicitNote } : {}),
         };
-        if (i >= 0) list[i] = normalizedEntry;
-        else list.push(normalizedEntry);
-        await writeJson(STORAGE_KEYS.addressBook, list);
-        return listAddressBook();
+        const match = byId ?? findDevice(list, incoming);
+        const index = match ? list.indexOf(match) : list.length;
+        if (match) {
+          list.splice(index, 1);
+          incoming.id = match.id;
+          if (!byId || !incoming.alias.trim()) incoming.alias = match.alias;
+          if (!byId) {
+            const preservedNote = match.note ?? explicitNote;
+            if (preservedNote) incoming.note = preservedNote;
+            else delete incoming.note;
+          }
+          if (!byId || findDevice([match], incoming)) list.unshift(match);
+        }
+        const next = coalesceDevices([incoming, ...list]);
+        const merged = next.shift()!;
+        if (byId) {
+          if (resolvedMac) merged.mac = resolvedMac;
+          else delete merged.mac;
+          if (explicitNote) merged.note = explicitNote;
+          else delete merged.note;
+        } else if (!merged.note) {
+          delete merged.note;
+        }
+        next.splice(index, 0, merged);
+        await writeJson(STORAGE_KEYS.addressBook, next);
+        return next;
       });
       addressBookTopic.emit(emitted);
     },
@@ -1221,6 +1266,7 @@ export function createBrowserAdapter(opts: BrowserAdapterOptions): BrowserAdapte
       localAuth.dispose();
       stopLanPolling();
       lanPeersMap.clear();
+      observations.clear();
       if (typeof globalRoot.removeEventListener === "function") {
         globalRoot.removeEventListener("iwr:deep-link", onCustomDeepLink);
       }

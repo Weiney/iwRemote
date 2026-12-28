@@ -37,6 +37,23 @@ afterEach(() => {
 });
 
 describe("unified device naming across all surfaces", () => {
+  it("hides duplicate mobile cards on All but keeps management tabs and address-only matches", async () => {
+    const user = userEvent.setup();
+    const adapter = createMockAdapter({ kind: "mobile", canHost: false });
+    await seedUnifiedDevice(adapter);
+    await adapter.addRecent({
+      addr: "192.0.2.45:21120", altAddrs: [LAN_ADDR], name: "Alternate", platform: "linux", lastConnected: 1,
+    });
+    await renderApp(adapter, "#/devices");
+    expect(await screen.findByText(ALIAS)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "地址簿" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "最近连接" })).toBeNull();
+    expect(screen.getByRole("region", { name: "局域网在线" })).toHaveClass("iwr-devices__card--tall");
+    for (const name of ["地址簿", "最近连接"]) {
+      await user.click(screen.getByRole("button", { name }));
+      expect(within(screen.getByRole("region", { name })).getAllByText(ALIAS).length).toBeGreaterThan(0);
+    }
+  });
   it("unifies alias across Desktop & Mobile Home ConnectCard (LAN, Recents, manual & QR connect)", async () => {
     const user = userEvent.setup();
     const desktop = createMockAdapter({ kind: "desktop" });
@@ -47,8 +64,11 @@ describe("unified device naming across all surfaces", () => {
     const recentsSection = screen.getByRole("region", { name: "最近连接" });
     expect(within(lanSection).getByText(ALIAS)).toBeInTheDocument();
     expect(within(lanSection).queryByText("Office-PC")).not.toBeInTheDocument();
-    expect(within(recentsSection).getByText(ALIAS)).toBeInTheDocument();
-    expect(recentsSection.querySelector(".iwr-list__name")).toHaveTextContent(ALIAS);
+    expect(within(recentsSection).queryByText(ALIAS)).not.toBeInTheDocument();
+    expect(recentsSection.querySelector(".iwr-tag")).toBeNull();
+    const online = desktop.mock.lanPeers;
+    act(() => desktop.mock.setLanPeers([]));
+    expect(await within(recentsSection).findByText(ALIAS)).toBeInTheDocument();
 
     // Clicking Recent item first forwards unified alias as targetName (before LAN connect overwrites recent addr)
     await user.click(within(recentsSection).getByRole("button", { name: new RegExp(ALIAS) }));
@@ -60,6 +80,7 @@ describe("unified device naming across all surfaces", () => {
     });
 
     // Clicking LAN item forwards unified alias as targetName
+    act(() => desktop.mock.setLanPeers(online));
     await user.click(within(lanSection).getByRole("button", { name: new RegExp(ALIAS) }));
     await waitFor(() => expect(desktop.mock.viewerOpened).toHaveLength(2));
     expect(desktop.mock.viewerOpened[1]).toMatchObject({
@@ -91,7 +112,8 @@ describe("unified device naming across all surfaces", () => {
     const mobileLan = await screen.findByRole("region", { name: "局域网在线设备" });
     const mobileRecents = screen.getByRole("region", { name: "最近连接" });
     expect(within(mobileLan).getByText(ALIAS)).toBeInTheDocument();
-    expect(within(mobileRecents).getByText(ALIAS)).toBeInTheDocument();
+    expect(within(mobileRecents).queryByText(ALIAS)).not.toBeInTheDocument();
+    expect(mobileRecents.querySelector(".iwr-m-recents-quiet")).not.toBeNull();
 
     await user.click(screen.getByTestId("mobile-scan-hero"));
     await waitFor(() => expect(mobile.mock.viewerOpened).toHaveLength(1));
@@ -109,32 +131,25 @@ describe("unified device naming across all surfaces", () => {
     await renderApp(a, "#/devices");
 
     const lanRegion = await screen.findByRole("region", { name: "局域网在线" });
-    const bookRegion = screen.getByRole("region", { name: "地址簿" });
-    const recentsRegion = screen.getByRole("region", { name: "最近连接" });
-
     expect(within(lanRegion).getByText(ALIAS)).toBeInTheDocument();
     expect(within(lanRegion).getByText("研发机")).toBeInTheDocument();
     expect(within(lanRegion).queryByText("Office-PC")).not.toBeInTheDocument();
-
-    expect(within(bookRegion).getByText(ALIAS)).toBeInTheDocument();
-    expect(within(recentsRegion).getByText(ALIAS)).toBeInTheDocument();
-    expect(within(recentsRegion).getByText("研发机")).toBeInTheDocument();
-    expect(recentsRegion.querySelector(".iwr-list__name")).toHaveTextContent(ALIAS);
-
-    // Search matches by alias AND by original LAN hostname
+    expect(screen.getAllByText(ALIAS)).toHaveLength(1);
+    for (const name of ["地址簿", "最近连接"]) {
+      expect(screen.getByRole("region", { name }).querySelector(".iwr-tag")).toHaveTextContent("0");
+    }
     const search = screen.getByLabelText("搜索设备");
-    await user.type(search, ALIAS);
-    expect(within(lanRegion).getByText(ALIAS)).toBeInTheDocument();
+    for (const query of [ALIAS, "Office-PC"]) {
+      await user.type(search, query);
+      expect(within(lanRegion).getByText(ALIAS)).toBeInTheDocument();
+      await user.clear(search);
+    }
+    const select = async (name: string) => {
+      await user.click(screen.getByRole("button", { name }));
+      return screen.getByRole("region", { name });
+    };
+    const bookRegion = await select("地址簿");
     expect(within(bookRegion).getByText(ALIAS)).toBeInTheDocument();
-    expect(within(recentsRegion).getByText(ALIAS)).toBeInTheDocument();
-
-    await user.clear(search);
-    await user.type(search, "Office-PC");
-    expect(within(lanRegion).getByText(ALIAS)).toBeInTheDocument();
-
-    await user.clear(search);
-
-    // Editing alias in Address Book immediately updates LAN & Recents
     await user.click(within(bookRegion).getByRole("button", { name: "编辑" }));
     const editDialog = await screen.findByRole("dialog", { name: "编辑设备" });
     const aliasInput = within(editDialog).getByLabelText("备注名");
@@ -142,7 +157,10 @@ describe("unified device naming across all surfaces", () => {
     await user.type(aliasInput, "研发工作站-Pro");
     await user.click(within(editDialog).getByRole("button", { name: "保存" }));
 
-    expect(await within(lanRegion).findByText("研发工作站-Pro")).toBeInTheDocument();
+    expect(await within(bookRegion).findByText("研发工作站-Pro")).toBeInTheDocument();
+    expect(within(await select("局域网在线")).getByText("研发工作站-Pro")).toBeInTheDocument();
+    const recentsRegion = await select("最近连接");
+    expect(within(recentsRegion).getByText("研发机")).toBeInTheDocument();
     expect(within(recentsRegion).getByText("研发工作站-Pro")).toBeInTheDocument();
 
     // Connecting from Recents passes unified alias across control & terminal buttons
@@ -155,9 +173,10 @@ describe("unified device naming across all surfaces", () => {
     });
 
     // Deleting bookmark immediately restores raw LAN & fallback Recent names
-    await user.click(within(bookRegion).getByRole("button", { name: "删除" }));
-    await waitFor(() => expect(within(lanRegion).getByText("Office-PC")).toBeInTheDocument());
-    expect(recentsRegion.querySelector(".iwr-list__name")).toHaveTextContent("研发工作站-Pro");
+    await user.click(within(await select("地址簿")).getByRole("button", { name: "删除" }));
+    expect(within(await select("局域网在线")).getByText("Office-PC")).toBeInTheDocument();
+    const history = await select("最近连接");
+    expect(history.querySelector(".iwr-list__name")).toHaveTextContent("研发工作站-Pro");
 
     // Re-seeding a recent whose raw hostname was preserved also restores raw hostname on bookmark delete
     await act(async () => {
@@ -175,9 +194,9 @@ describe("unified device naming across all surfaces", () => {
         alias: ALIAS,
       });
     });
-    expect(await within(recentsRegion).findByText(ALIAS)).toBeInTheDocument();
-    await user.click(within(bookRegion).getByRole("button", { name: "删除" }));
-    await waitFor(() => expect(recentsRegion.querySelector(".iwr-list__name")).toHaveTextContent(OLD_RECENT_ADDR));
+    expect(await within(history).findByText(ALIAS)).toBeInTheDocument();
+    await user.click(within(await select("地址簿")).getByRole("button", { name: "删除" }));
+    expect((await select("最近连接")).querySelector(".iwr-list__name")).toHaveTextContent(OLD_RECENT_ADDR);
   });
 
   it("unifies alias, dual-name search, and manual connect metadata in TrayPopover", async () => {
@@ -222,6 +241,7 @@ describe("unified device naming across all surfaces", () => {
     await a.openViewer({
       sessionId: "s-viewer",
       addr: LAN_ADDR,
+      altAddrs: [OLD_RECENT_ADDR, LAN_ADDR],
       expectedFingerprint: SHARED_FP,
       targetName: "Office-PC",
       targetPlatform: "windows",
@@ -262,12 +282,14 @@ describe("unified device naming across all surfaces", () => {
     expect(await screen.findByRole("heading", { name: "连接 新主机别名" })).toBeInTheDocument();
 
     // Completing handshake records real underlying hostname in RecentEntry.name for clean fallback
+    Object.defineProperty(peer, "connectedAddr", { value: OLD_RECENT_ADDR });
     act(() => {
       peer.connect({ fingerprint: SHARED_FP, name: "Office-PC" });
     });
     await waitFor(async () => {
       const recents = await a.listRecents();
       expect(recents[0]?.name).toBe("Office-PC");
+      expect(recents[0]).toMatchObject({ addr: OLD_RECENT_ADDR, altAddrs: [LAN_ADDR] });
     });
   });
 

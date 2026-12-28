@@ -203,6 +203,8 @@ describe("home (Serverless Direct P2P)", () => {
     await waitFor(() => expect(a.mock.viewerOpened).toHaveLength(1));
 
     const recents = await screen.findByRole("region", { name: "最近连接" });
+    expect(within(recents).queryByText("Office-PC")).not.toBeInTheDocument();
+    act(() => a.mock.setLanPeers([]));
     expect(await within(recents).findByText("Office-PC")).toBeInTheDocument();
     expect(await a.listRecents()).toHaveLength(1);
 

@@ -10,5 +10,6 @@ export * from "./guards.js";
 export * from "./defaults.js";
 export * from "./ws-url.js";
 export * from "./links.js";
+export * from "./device-identity.js";
 export * from "./qr.js";
 export * from "./wol.js";

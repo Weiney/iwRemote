@@ -2,6 +2,8 @@ import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } 
 import { ArrowRight, ChevronDown, ChevronRight, FolderOpen, Link2, Loader2, MonitorSmartphone, QrCode, Radio, RefreshCw, X } from "lucide-react";
 import {
   DEFAULT_DIRECT_PORT,
+  coalesceDevices,
+  findDevice,
   isDesktopScreenMode,
   normalizeHostAddr,
   parseConnectLink,
@@ -57,7 +59,11 @@ export function ConnectCard({
   const requireAuthForSaved = Boolean(settings?.requireAuthForSavedPassword);
   const { connect, busy, errorKey } = useConnect();
   const { peers: lanPeers, probing, probe } = useLanPeers();
-  const [recents, reloadRecents] = useRecents();
+  const [history, reloadRecents] = useRecents();
+  const recents = useMemo(
+    () => coalesceDevices(history).filter((r) => !findDevice(lanPeers, r)),
+    [history, lanPeers],
+  );
   const [book] = useAddressBook();
   const { getPeerGuardStatus } = useLoopGuard();
 
@@ -261,26 +267,9 @@ export function ConnectCard({
         addr: norm,
         altAddrs: targetAlts,
       });
-      const addrSet = new Set<string>();
-      if (norm) addrSet.add(norm);
-      for (const a of targetAlts ?? []) {
-        const n = normalizeHostAddr(a, DEFAULT_DIRECT_PORT) ?? a.trim().toLowerCase();
-        if (n) addrSet.add(n);
-      }
-      const matchedLan = lanPeers.find((p) => {
-        const pFp = p.fingerprint.trim().toLowerCase();
-        if (cleanFp && pFp === cleanFp) return true;
-        if (cleanFp && pFp && cleanFp !== pFp) return false;
-        return p.addrs.some((a) => addrSet.has(normalizeHostAddr(a, DEFAULT_DIRECT_PORT) ?? a.trim().toLowerCase()));
-      });
-      const matchedRecent = recents.find((r) => {
-        const rFp = r.fingerprint?.trim().toLowerCase();
-        if (cleanFp && rFp === cleanFp) return true;
-        if (cleanFp && rFp && cleanFp !== rFp) return false;
-        return [r.addr, ...(r.altAddrs ?? [])].some((a) =>
-          addrSet.has(normalizeHostAddr(a, DEFAULT_DIRECT_PORT) ?? a.trim().toLowerCase()),
-        );
-      });
+      const target = { fingerprint: cleanFp, addr: norm ?? undefined, altAddrs: targetAlts };
+      const matchedLan = findDevice(lanPeers, target);
+      const matchedRecent = findDevice(history, target);
       const targetName = matchedBook?.alias.trim() || matchedLan?.name || matchedRecent?.name;
       const targetPlatform = matchedBook?.platform ?? matchedLan?.platform ?? matchedRecent?.platform;
       return {
@@ -288,7 +277,7 @@ export function ConnectCard({
         ...(targetPlatform ? { targetPlatform } : {}),
       };
     },
-    [book, lanPeers, recents],
+    [book, history, lanPeers],
   );
 
   const handleScannedPayload = useCallback(
@@ -1037,7 +1026,7 @@ export function ConnectCard({
                         const peerGuard = getPeerGuardStatus(r.fingerprint);
                         const desktopBlocked = Boolean(peerGuard && isDesktopScreenMode(mode));
                         return (
-                        <li key={r.addr} className="iwr-list__item">
+                        <li key={r.fingerprint ?? r.addr} className="iwr-list__item">
                           <button
                             type="button"
                             className="iwr-list__main"
@@ -1081,7 +1070,7 @@ export function ConnectCard({
                           <IconButton
                             className="iwr-icon-btn--compact"
                             label={t("app.recents.remove")}
-                            onClick={() => void adapter.removeRecent(r.addr).then(reloadRecents)}
+                            onClick={() => void adapter.removeRecent(r.fingerprint ?? r.addr).then(reloadRecents)}
                           >
                             <X size={15} />
                           </IconButton>
@@ -1344,7 +1333,7 @@ export function ConnectCard({
                       const peerGuard = getPeerGuardStatus(r.fingerprint);
                       const desktopBlocked = Boolean(peerGuard && isDesktopScreenMode(mode));
                       return (
-                      <li key={r.addr} className="iwr-list__item">
+                      <li key={r.fingerprint ?? r.addr} className="iwr-list__item">
                         <button
                           type="button"
                           className="iwr-list__main"
@@ -1380,7 +1369,7 @@ export function ConnectCard({
                         <IconButton
                           className="iwr-icon-btn--compact"
                           label={t("app.recents.remove")}
-                          onClick={() => void adapter.removeRecent(r.addr).then(reloadRecents)}
+                          onClick={() => void adapter.removeRecent(r.fingerprint ?? r.addr).then(reloadRecents)}
                         >
                           <X size={13} />
                         </IconButton>

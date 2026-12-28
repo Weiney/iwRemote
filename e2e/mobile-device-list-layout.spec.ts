@@ -237,7 +237,7 @@ async function assertUnifiedTwoRowSingleLineActions(page: Page, label: string, m
     return { count: cards.length, errors };
   }, minTouchHeight);
 
-  expect(report.count, `${label}: expected unified cards`).toBeGreaterThanOrEqual(4);
+  expect(report.count, `${label}: expected unified cards`).toBeGreaterThanOrEqual(3);
   expect(report.errors, `${label}: unified card layout issues:\n${report.errors.join("\n")}`).toEqual([]);
 }
 
@@ -281,8 +281,8 @@ test.describe("Mobile & Responsive Device List Unified 2-Row Card Layout", () =>
         await expect(page.locator(".iwr-devices")).toBeVisible();
         // Wait for LAN beacon peer + AddressBook + Recents to render
         await expect(page.getByRole("region", { name: "局域网在线" }).locator(".iwr-device-card")).toHaveCount(1);
-        await expect(page.getByRole("region", { name: "地址簿" }).locator(".iwr-device-card")).toHaveCount(2);
-        await expect(page.getByRole("region", { name: "最近连接" }).locator(".iwr-device-card")).toHaveCount(2);
+        await expect(page.getByRole("region", { name: "地址簿" }).locator(".iwr-device-card")).toHaveCount(1);
+        await expect(page.getByRole("region", { name: "最近连接" }).locator(".iwr-device-card")).toHaveCount(1);
 
         await assertZeroOverflow(page, vp.label);
         await assertUnifiedTwoRowSingleLineActions(page, vp.label, 36);
@@ -344,7 +344,7 @@ test.describe("Mobile & Responsive Device List Unified 2-Row Card Layout", () =>
       const page = await narrowCtx.newPage();
       await seedDevicesStorage(page, srv!.port, "light", "en");
       await page.goto(`${srv!.origin}/#/devices`);
-      await expect(page.getByRole("region", { name: "Address book" }).locator(".iwr-device-card")).toHaveCount(2);
+      await expect(page.getByRole("region", { name: "Address book" }).locator(".iwr-device-card")).toHaveCount(1);
       await assertZeroOverflow(page, "narrow-web-375x812-en");
       await assertUnifiedTwoRowSingleLineActions(page, "narrow-web-375x812-en", 36);
       await expect(
@@ -371,7 +371,7 @@ test.describe("Mobile & Responsive Device List Unified 2-Row Card Layout", () =>
       const page = await desktopCtx.newPage();
       await seedDevicesStorage(page, srv!.port, "light");
       await page.goto(`${srv!.origin}/#/devices`);
-      await expect(page.getByRole("region", { name: "地址簿" }).locator(".iwr-device-card")).toHaveCount(2);
+      await expect(page.getByRole("region", { name: "地址簿" }).locator(".iwr-device-card")).toHaveCount(1);
       await assertZeroOverflow(page, "desktop-1280x800");
       await expect(page.locator(".iwr-device-card--unified")).toHaveCount(0);
       await expect(page.getByRole("button", { name: "更多操作" })).toHaveCount(0);

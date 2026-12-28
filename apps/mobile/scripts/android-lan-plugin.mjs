@@ -108,6 +108,7 @@ class IwrLanPlugin : Plugin() {
         }
         val payloads = listOf(DISCOVER_V1_PAYLOAD.toByteArray(), DISCOVER_V3_JSON.toByteArray())
         val peersByFp = linkedMapOf<String, JSObject>()
+        val sendersByFp = mutableMapOf<String, MutableSet<String>>()
         try {
             DatagramSocket().use { sock ->
                 sock.broadcast = true
@@ -124,14 +125,33 @@ class IwrLanPlugin : Plugin() {
                     sock.soTimeout = remaining
                     val pkt = DatagramPacket(rxBuf, rxBuf.size)
                     try { sock.receive(pkt) } catch (_: SocketTimeoutException) { break } catch (_: Exception) { break }
-                    parseBeaconPacket(String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8), pkt.address?.hostAddress.orEmpty(), peersByFp)
+                    parseBeaconPacket(String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8), pkt.address?.hostAddress.orEmpty(), peersByFp, sendersByFp)
                 }
             }
         } catch (_: Exception) {}
         return JSArray().apply { for (peer in peersByFp.values) put(peer) }
     }
 
-    private fun parseBeaconPacket(text: String, senderIp: String, peersByFp: MutableMap<String, JSObject>) {
+    private fun privateSubnet(addr: String): String? {
+        val host = extractIpv4Host(addr) ?: return null
+        val octets = host.split('.').map { it.toInt() }
+        return if (octets[0] == 10 || (octets[0] == 192 && octets[1] == 168) ||
+            (octets[0] == 172 && octets[1] in 16..31)) host.substringBeforeLast('.') else null
+    }
+
+    private fun beaconHost(raw: String, port: Int): String? {
+        val text = raw.trim().lowercase()
+        val value = if (text.count { it == ':' } > 1 && !text.startsWith("[")) "[" + text + "]" else text
+        val uri = try { java.net.URI("http://" + value) } catch (_: Exception) { return null }
+        val host = uri.host ?: return null
+        if (uri.userInfo != null || uri.path.isNotEmpty() || uri.query != null || uri.fragment != null ||
+            host == "localhost" || host == "[::1]" || host.startsWith("127.")) return null
+        val resolvedPort = if (uri.port == -1) port else uri.port
+        return if (resolvedPort in 1..65535) host + ":" + resolvedPort else null
+    }
+
+    private fun parseBeaconPacket(text: String, senderIp: String, peersByFp: MutableMap<String, JSObject>,
+                                  sendersByFp: MutableMap<String, MutableSet<String>>) {
         val obj = try { JSONObject(text) } catch (_: Exception) { return }
         val msgType = obj.optString("t", "iwr-beacon")
         if (msgType.isNotEmpty() && msgType != "iwr-beacon") return
@@ -139,15 +159,24 @@ class IwrLanPlugin : Plugin() {
         val name = obj.optString("name", "").trim()
         if (fp.length < 16 || name.isEmpty()) return
         val port = obj.optInt("port", DEFAULT_DIRECT_PORT).let { if (it in 1..65535) it else DEFAULT_DIRECT_PORT }
-        val addrSet = linkedSetOf<String>()
-        if (senderIp.isNotEmpty() && !senderIp.contains(":")) addrSet.add("\$senderIp:\$port")
+        val hostAddrs = linkedSetOf<String>()
         obj.optJSONArray("addrs")?.let { arr ->
-            for (i in 0 until arr.length()) arr.optString(i, "").trim().takeIf { it.isNotEmpty() }?.let { addrSet.add(it) }
+            for (i in 0 until arr.length()) {
+                val raw = arr.opt(i) as? String ?: continue
+                beaconHost(raw, port)?.let { hostAddrs.add(it) }
+            }
         }
-        peersByFp[fp]?.optJSONArray("addrs")?.let { arr ->
-            for (i in 0 until arr.length()) arr.optString(i, "").trim().takeIf { it.isNotEmpty() }?.let { addrSet.add(it) }
+        val senders = sendersByFp.getOrPut(fp) { linkedSetOf() }
+        if (extractIpv4Host(senderIp) != null) senders.add(senderIp + ":" + port)
+        val subnets = hostAddrs.mapNotNull { privateSubnet(it) }.toSet()
+        val addrsJs = JSArray().apply {
+            for (a in hostAddrs) if (a in senders) put(a)
+            for (a in hostAddrs) if (a !in senders) put(a)
+            for (a in senders) {
+                if (a !in hostAddrs && !(hostAddrs.isNotEmpty() && a.startsWith("127.")) && privateSubnet(a) !in subnets) put(a)
+            }
         }
-        val addrsJs = JSArray().apply { for (a in addrSet) put(a) }
+        if (addrsJs.length() == 0) return
         val mac = normalizeMac(obj.optString("mac", "")) ?: peersByFp[fp]?.optString("mac", "")?.takeIf { it.isNotEmpty() }
         peersByFp[fp] = JSObject()
             .put("fingerprint", fp)
@@ -155,6 +184,8 @@ class IwrLanPlugin : Plugin() {
             .put("platform", obj.optString("platform", "macos").ifEmpty { "macos" })
             .put("port", port)
             .put("addrs", addrsJs)
+            .put("hostAddrs", JSArray().apply { for (a in hostAddrs) put(a) })
+            .put("senders", JSArray().apply { for (a in senders) put(a) })
             .put("lastSeen", System.currentTimeMillis())
             .apply { if (mac != null) put("mac", mac) }
     }

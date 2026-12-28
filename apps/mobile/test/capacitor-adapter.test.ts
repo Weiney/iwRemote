@@ -71,6 +71,8 @@ const mocks = vi.hoisted(() => {
           platform: string;
           port: number;
           addrs: string[];
+          hostAddrs?: string[];
+          senders?: string[];
           mac?: string;
         }>;
       }> => ({
@@ -559,6 +561,21 @@ describe("capacitor-adapter (Serverless Direct P2P)", () => {
     adapter.dispose();
   });
 
+  it("combines native sender observations across probes without reviving a reflected route", async () => {
+    const adapter = createCapacitorAdapter({ appVersion: "test" });
+    const a = "192.168.1.20:21120";
+    const b = "10.0.0.20:21120";
+    const gateway = "192.168.1.1:21120";
+    for (const sender of [b, a, b]) {
+      mocks.lanProbe.mockResolvedValueOnce({ peers: [{
+        fingerprint: "a".repeat(16), platform: "linux", name: "Host", port: 21120,
+        addrs: sender === a ? [a, b] : [b, a], hostAddrs: [a, b], senders: [sender, gateway],
+      }] });
+      await adapter.probeLanPeers!();
+    }
+    expect((await adapter.listLanPeers!()).map((p) => p.addrs)).toEqual([[a, b]]);
+    adapter.dispose();
+  });
   it("bridges Capacitor.Plugins.IwrLan.probe into listLanPeers/probeLanPeers", async () => {
     const adapter = createCapacitorAdapter({ appVersion: "3.0.0" });
     await adapter.ready;

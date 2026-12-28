@@ -352,6 +352,10 @@ describe("patchAppDelegateSwift", () => {
     expect(out).toContain("SO_BROADCAST");
     expect(out).toContain('peerRecord["mac"] = resolvedMac');
     expect(out).toContain("getifaddrs");
+    expect(out).toContain("sendersByFp[fp]");
+    expect(out).toContain("hostAddrs.filter { senders.contains($0) }");
+    expect(out).toContain("hostAddrs.filter { !senders.contains($0) }");
+    expect(out).toContain("privateSubnet(addr), subnets.contains(subnet) { continue }");
     expect(out).toContain("239.255.77.88");
     expect(out).toContain("iwr-discover");
     expect(out).toContain("iwr-beacon");
