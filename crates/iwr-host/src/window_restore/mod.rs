@@ -522,35 +522,32 @@ impl WindowRestoreManager {
     }
 
     pub fn acquire_visual_session_guard(&self) -> VisualSessionHealerGuard {
-        if self.is_fake() {
-            return VisualSessionHealerGuard::noop();
-        }
         #[cfg(any(target_os = "macos", test))]
-        if let Some(ref gate) = self.healer_gate {
-            return VisualSessionHealerGuard {
-                _inner: gate.acquire_visual_session(),
-            };
+        if !self.is_fake() {
+            if let Some(ref gate) = self.healer_gate {
+                return VisualSessionHealerGuard {
+                    _inner: gate.acquire_visual_session(),
+                };
+            }
         }
         VisualSessionHealerGuard::noop()
     }
 
     pub fn schedule_compositor_heal(&self) {
-        if self.is_fake() {
-            return;
-        }
         #[cfg(any(target_os = "macos", test))]
-        if let Some(ref gate) = self.healer_gate {
-            let _ = gate.schedule_heal_if_active();
+        if !self.is_fake() {
+            if let Some(ref gate) = self.healer_gate {
+                let _ = gate.schedule_heal_if_active();
+            }
         }
     }
 
     fn enter_compositor_heal_cooldown_and_schedule(&self) {
-        if self.is_fake() {
-            return;
-        }
         #[cfg(any(target_os = "macos", test))]
-        if let Some(ref gate) = self.healer_gate {
-            gate.enter_cooldown_and_schedule_heal();
+        if !self.is_fake() {
+            if let Some(ref gate) = self.healer_gate {
+                gate.enter_cooldown_and_schedule_heal();
+            }
         }
     }
 
