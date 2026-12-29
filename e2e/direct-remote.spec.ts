@@ -79,7 +79,7 @@ test.describe("iwRemote v3 Serverless Direct P2P & 7-Viewport Zero-Overflow E2E"
       await expect(page.locator(".iwr-connect")).toBeVisible();
       await expect(page.locator(".iwr-lan")).toContainText("LivingRoom Workstation");
       await expect(page.locator(".iwr-lan")).not.toContainText("LivingRoom-PC");
-      await expect(page.locator(".iwr-recents")).toContainText("LivingRoom Workstation");
+      await expect(page.locator(".iwr-recents")).not.toContainText("LivingRoom Workstation");
 
       // 1. Wrong password surfaces auth error from live Rust host
       await page.getByLabel("目标地址").fill(`127.0.0.1:${host.port}`);

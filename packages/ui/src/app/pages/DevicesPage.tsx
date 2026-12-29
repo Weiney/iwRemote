@@ -15,7 +15,7 @@ import {
 } from "@iwr/protocol";
 import { BlinkyScene, emitBlinkyReaction } from "../../shared/BrandMascot";
 import { useAdapter } from "../../shared/context";
-import { findMatchingBookEntry, resolvePeerDisplayName } from "../../shared/deviceIdentity";
+import { deviceSections, findMatchingBookEntry, resolvePeerDisplayName } from "../../shared/deviceIdentity";
 import { useT } from "../../shared/i18n";
 import { ModalPresence, SegmentedControl, type SegmentOption, usePresence } from "../../shared/primitives";
 import { Dialog, Field } from "../components";
@@ -80,8 +80,8 @@ export function DevicesPage() {
   const mobilePool = useMobileSessions();
   const settings = useContext(SettingsContext)?.settings;
   const { connect, busy, errorKey } = useConnect();
-  const { peers: lanPeers, probing, probe } = useLanPeers();
-  const [recents, reloadRecents] = useRecents();
+  const { peers, probing, probe } = useLanPeers();
+  const [history, reloadRecents] = useRecents();
   const [book, reloadBook] = useAddressBook();
   const { getPeerGuardStatus } = useLoopGuard();
 
@@ -99,6 +99,10 @@ export function DevicesPage() {
   const [editing, setEditing] = useState<AddressDialogState | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<DeviceFilter>("all");
+  const { lan: lanPeers, book: visibleBook, recents } = useMemo(
+    () => deviceSections(peers, book, history, filter === "all"),
+    [peers, book, history, filter],
+  );
   const [toastOpen, setToastOpen] = useState(false);
   const [toastText, setToastText] = useState("");
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -124,7 +128,7 @@ export function DevicesPage() {
     };
   }, []);
 
-  useAutoLearnLanMacs(lanPeers, book, reloadBook);
+  useAutoLearnLanMacs(peers, book, reloadBook);
   const { canWake, wakingId, wakeDevice } = useWakeOnLan(showToast);
 
   const copyFingerprint = useCallback(
@@ -276,7 +280,7 @@ export function DevicesPage() {
 
   const filteredBook = useMemo(
     () =>
-      book.filter((e) =>
+      visibleBook.filter((e) =>
         matchesDeviceQuery(query, [
           e.alias,
           e.addr,
@@ -287,7 +291,7 @@ export function DevicesPage() {
           e.note,
         ]),
       ),
-    [book, query],
+    [visibleBook, query],
   );
 
   const filteredRecents = useMemo(
@@ -326,14 +330,14 @@ export function DevicesPage() {
   const showBook = filter === "all" || filter === "book";
   const showRecents = filter === "all" || filter === "recents";
   const hasLanCard = showLan && Boolean(adapter.listLanPeers);
-  const allEmpty = lanPeers.length === 0 && book.length === 0 && recents.length === 0;
+  const allEmpty = lanPeers.length === 0 && visibleBook.length === 0 && recents.length === 0;
   const useMobileUnifiedEmpty = isMobile && filter === "all" && allEmpty;
-  const suppressEmptyBookOnAll = isMobile && filter === "all" && !allEmpty && book.length === 0;
+  const suppressEmptyBookOnAll = isMobile && filter === "all" && !allEmpty && visibleBook.length === 0;
   const suppressEmptyRecentsOnAll = isMobile && filter === "all" && !allEmpty && recents.length === 0;
   const visibleCardCount = Number(hasLanCard) + Number(showBook && !suppressEmptyBookOnAll) + Number(showRecents && !suppressEmptyRecentsOnAll);
 
   const lanHasItems = lanPeers.length > 0 && filteredLan.length > 0;
-  const bookHasItems = book.length > 0 && filteredBook.length > 0;
+  const bookHasItems = visibleBook.length > 0 && filteredBook.length > 0;
   const recentsHasItems = recents.length > 0 && filteredRecents.length > 0;
 
   const lanSection = hasLanCard ? (
@@ -558,7 +562,7 @@ export function DevicesPage() {
           </div>
         </div>
         <div className="iwr-devices__card-body">
-          {book.length === 0 ? (
+          {visibleBook.length === 0 ? (
             <div className="iwr-empty-mascot">
               <BlinkyScene kind="book-empty" size="sm" />
               <p className="iwr-empty-inline">{t("app.devices.empty")}</p>
@@ -848,7 +852,7 @@ export function DevicesPage() {
                   danger: true,
                   dividerBefore: true,
                   icon: <X size={actionIconSize} />,
-                  onClick: () => void adapter.removeRecent(r.addr).then(reloadRecents),
+                  onClick: () => void adapter.removeRecent(r.fingerprint ?? r.addr).then(reloadRecents),
                 };
 
                 const connectBtn = (
@@ -896,7 +900,7 @@ export function DevicesPage() {
 
                 return (
                   <DeviceCardItem
-                    key={r.addr}
+                    key={r.fingerprint ?? r.addr}
                     displayName={displayName}
                     platform={r.platform}
                     primaryAddr={r.addr}

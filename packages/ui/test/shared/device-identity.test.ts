@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest";
 import type { AddressBookEntry } from "@iwr/protocol";
-import { findMatchingBookEntry, resolvePeerDisplayName } from "../../src/shared/deviceIdentity";
+import { deviceSections, findMatchingBookEntry, resolvePeerDisplayName } from "../../src/shared/deviceIdentity";
 
 describe("deviceIdentity", () => {
+  it("merges online routes, removes offline bookmark overlaps and retains conflicting fingerprints", () => {
+    const a = "192.0.2.20:21120";
+    const b = "198.51.100.20:21120";
+    const c = "10.0.0.20:21120";
+    const peer = { fingerprint: "a".repeat(16), name: "Host", addrs: [a], port: 21120, platform: "linux" as const, lastSeen: 1 };
+    const saved = [{ id: "online", alias: "Office", addr: b, altAddrs: ["192.0.2.20"] }, { id: "offline", alias: "Lab", addr: c }];
+    const recent = { addr: c, name: "Lab", platform: "linux" as const, lastConnected: 1 };
+    const other = { ...recent, addr: a, fingerprint: "b".repeat(16) };
+    const result = deviceSections([peer], saved, [recent, other], true);
+    expect(result.lan[0]?.addrs).toEqual([a, b]);
+    expect(result.book).toEqual([saved[1]]);
+    expect(result.recents).toEqual([other]);
+    expect(deviceSections([peer], saved, [recent, other], false).recents).toEqual([recent, other]);
+  });
   it("prioritizes exact fingerprint match across DHCP IP changes over an earlier IP-only entry", () => {
     const book: readonly AddressBookEntry[] = [
       { id: "ip-only", addr: "192.168.1.88:21120", alias: "Stale IP Bookmark" },

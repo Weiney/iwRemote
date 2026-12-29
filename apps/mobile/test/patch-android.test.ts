@@ -304,7 +304,11 @@ describe("patchAndroidProject & CLI integration", () => {
           file: "IwrLanPlugin.kt",
           jsName: "IwrLan",
           methods: ["probe", "sendWakeOnLan"],
-          tokens: ["MulticastLock", "IWR_DISCOVER_V1", "iwr-discover", "MAGIC_PACKET_BYTES = 102"],
+          tokens: [
+            "MulticastLock", "IWR_DISCOVER_V1", "iwr-discover", "MAGIC_PACKET_BYTES = 102",
+            "sendersByFp.getOrPut(fp)", "for (a in hostAddrs) if (a in senders)",
+            "for (a in hostAddrs) if (a !in senders)", "privateSubnet(a) !in subnets",
+          ],
         },
         {
           file: "IwrSecureStorePlugin.kt",

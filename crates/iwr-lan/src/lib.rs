@@ -264,8 +264,23 @@ struct CachedHostIps {
     fetched_at_ms: u64,
 }
 
+// A declaration is not evidence that the interface replied.
+struct CachedPeer {
+    peer: LanPeer,
+    senders: Vec<(String, u64)>,
+}
+
+pub fn is_unmatched_private_neighbor(addr: &str, hosts: &[String]) -> bool {
+    let Ok(SocketAddr::V4(sender)) = addr.parse() else { return false };
+    is_rfc1918_ipv4(*sender.ip())
+        && !hosts.iter().any(|a| a == addr)
+        && hosts.iter().any(|a| {
+            matches!(a.parse(), Ok(SocketAddr::V4(host)) if host.ip().octets()[..3] == sender.ip().octets()[..3])
+        })
+}
+
 struct SharedState {
-    peers: Mutex<BTreeMap<String, LanPeer>>,
+    peers: Mutex<BTreeMap<String, CachedPeer>>,
     beacon: RwLock<Option<BeaconIdentity>>,
     cached_ips: RwLock<CachedHostIps>,
     broadcast_targets: RwLock<Vec<SocketAddr>>,
@@ -405,10 +420,10 @@ impl SharedState {
                 || beacon_fp
                     .as_deref()
                     .is_some_and(|bfp| bfp.eq_ignore_ascii_case(fp));
-            !is_own && now.saturating_sub(p.last_seen_ms) <= ttl
+            !is_own && now.saturating_sub(p.peer.last_seen_ms) <= ttl
         });
         let changed = guard.len() != before;
-        let mut list: Vec<LanPeer> = guard.values().cloned().collect();
+        let mut list: Vec<LanPeer> = guard.values().map(|p| p.peer.clone()).collect();
         list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.fingerprint.cmp(&b.fingerprint)));
         (list, changed)
     }
@@ -431,40 +446,16 @@ impl SharedState {
         }
 
         let mut addrs = Vec::new();
-        let src_ip = src_addr.ip();
-
-        // Prioritize non-loopback source IP first since that subnet route is proven reachable.
-        if !src_ip.is_loopback() && is_routable_ip(src_ip, false) {
-            let direct = match src_ip {
-                IpAddr::V4(v4) => format!("{v4}:{port}"),
-                IpAddr::V6(v6) => format!("[{v6}]:{port}"),
-            };
-            if let Some(norm) = normalize_host_addr(&direct, port) {
-                addrs.push(norm);
-            }
-        }
-
         for item in raw_addrs.into_iter().take(MAX_BEACON_RAW_ADDRS) {
             if let Some(norm) = normalize_host_addr(&item, port) {
-                if !addrs.contains(&norm) {
+                if !norm.starts_with("localhost:")
+                    && !norm.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
+                    && !addrs.contains(&norm)
+                {
                     addrs.push(norm);
                 }
             }
         }
-
-        if addrs.is_empty() && is_routable_ip(src_ip, true) {
-            let fallback = match src_ip {
-                IpAddr::V4(v4) => format!("{v4}:{port}"),
-                IpAddr::V6(v6) => format!("[{v6}]:{port}"),
-            };
-            if let Some(norm) = normalize_host_addr(&fallback, port) {
-                addrs.push(norm);
-            }
-        }
-        if addrs.is_empty() {
-            return;
-        }
-
         let clean_name = truncate_utf8(&name, 64);
         let incoming_mac = raw_mac.as_deref().and_then(normalize_mac_addr);
         let now = now_epoch_ms();
@@ -495,15 +486,45 @@ impl SharedState {
                     || beacon_fp
                         .as_deref()
                         .is_some_and(|bfp| bfp.eq_ignore_ascii_case(k));
-                !is_own && now.saturating_sub(p.last_seen_ms) <= ttl
+                !is_own && now.saturating_sub(p.peer.last_seen_ms) <= ttl
             });
             let pruned = guard.len() != before_len;
 
+            let hosts = &mut updated_peer.addrs;
+            let mut senders = guard
+                .get(&fp)
+                .filter(|prev| prev.peer.port == port)
+                .map(|prev| prev.senders.clone())
+                .unwrap_or_default();
+            senders.retain(|(_, seen)| now.saturating_sub(*seen) <= ttl);
+            if is_routable_ip(src_addr.ip(), hosts.is_empty()) {
+                let addr = SocketAddr::new(src_addr.ip(), port).to_string();
+                if let Some((_, seen)) = senders.iter_mut().find(|(a, _)| a == &addr) {
+                    *seen = now;
+                } else {
+                    if senders.len() == MAX_BEACON_RAW_ADDRS {
+                        senders.remove(0);
+                    }
+                    senders.push((addr, now));
+                }
+            }
+            hosts.sort_by_key(|a| !senders.iter().any(|(s, _)| s == a));
+            let declared = hosts.len();
+            for (addr, _) in &senders {
+                if !hosts.contains(addr) && !is_unmatched_private_neighbor(addr, &hosts[..declared])
+                    && (declared == 0 || !addr.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback()))
+                {
+                    hosts.push(addr.clone());
+                }
+            }
+            if hosts.is_empty() {
+                return;
+            }
             if updated_peer.mac.is_none() {
-                updated_peer.mac = guard.get(&fp).and_then(|prev| prev.mac.clone());
+                updated_peer.mac = guard.get(&fp).and_then(|prev| prev.peer.mac.clone());
             }
 
-            let metadata_changed = match guard.get(&fp) {
+            let metadata_changed = match guard.get(&fp).map(|p| &p.peer) {
                 Some(prev) => {
                     prev.name != updated_peer.name
                         || prev.platform != updated_peer.platform
@@ -519,8 +540,8 @@ impl SharedState {
                     if let Some(oldest_fp) = guard
                         .iter()
                         .min_by(|(ka, pa), (kb, pb)| {
-                            pa.last_seen_ms
-                                .cmp(&pb.last_seen_ms)
+                            pa.peer.last_seen_ms
+                                .cmp(&pb.peer.last_seen_ms)
                                 .then_with(|| ka.cmp(kb))
                         })
                         .map(|(k, _)| k.clone())
@@ -532,7 +553,7 @@ impl SharedState {
                     }
                 }
             }
-            guard.insert(fp, updated_peer);
+            guard.insert(fp, CachedPeer { peer: updated_peer, senders });
             pruned || evicted || metadata_changed
         };
 
@@ -1979,7 +2000,7 @@ fn enumerate_interface_info() -> InterfaceDiscoveryInfo {
         }
     }
 
-    info.ips.sort_by_key(|ip| ip_priority(*ip));
+    info.ips.sort_by_key(|ip| (ip_priority(*ip), *ip));
 
     let default_mask = Ipv4Addr::new(255, 255, 255, 0);
     for ip in &info.ips {
@@ -3302,11 +3323,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shared_state_peers_is_capped_at_256_and_raw_addrs_capped_at_16() {
+    fn test_peer_state() -> SharedState {
         let (events_tx, _) = broadcast::channel(4);
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let state = SharedState {
+        SharedState {
             peers: Mutex::new(BTreeMap::new()),
             beacon: RwLock::new(None),
             cached_ips: RwLock::new(CachedHostIps {
@@ -3337,8 +3357,44 @@ mod tests {
             bonjour_handle: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "macos")]
             bonjour_stopped: Arc::new(AtomicBool::new(false)),
-        };
+        }
+    }
 
+    #[test]
+    fn beacon_routes_keep_host_order_across_nics_and_filter_reflections() {
+        let state = test_peer_state();
+        let record = |id: u8, src: &str, hosts: &[&str]| {
+            let fingerprint = format!("{id:016x}");
+            state.record_beacon(ObservedBeacon {
+                fingerprint: fingerprint.clone(),
+                name: "Host".into(),
+                platform: Platform::Linux,
+                port: 21120,
+                raw_addrs: hosts.iter().map(|s| s.to_string()).collect(),
+                raw_mac: None,
+            }, src.parse().unwrap());
+            state.peers.lock().unwrap()[&fingerprint].peer.addrs.clone()
+        };
+        let a = "192.168.1.20:21120";
+        let b = "10.0.0.20:21120";
+        let hosts = [a, b, "192.168.1.20"];
+        let gateway = "192.168.1.1:21120";
+        let nat = "198.51.100.8:21120";
+        assert_eq!(record(1, gateway, &hosts), [a, b]);
+        assert_eq!(record(1, nat, &hosts), [a, b, nat]);
+        assert_eq!(record(2, gateway, &[]), [gateway]);
+        assert_eq!(record(2, gateway, &hosts), [a, b]);
+        assert_eq!(record(4, gateway, &["127.0.0.1:21120"]), [gateway]);
+        assert_eq!(record(5, "127.0.0.1:21120", &["127.0.0.1:21120"]), ["127.0.0.1:21120"]);
+        assert_eq!(record(3, b, &hosts), [b, a]);
+        for sender in [a, b, a, b] {
+            assert_eq!(record(3, sender, &hosts), [a, b]);
+        }
+    }
+
+    #[test]
+    fn shared_state_peers_is_capped_at_256_and_raw_addrs_capped_at_16() {
+        let state = test_peer_state();
         // Insert 260 distinct valid peers -> map remains capped at 256, evicting oldest entries.
         let src: SocketAddr = "192.168.1.50:21120".parse().unwrap();
         for i in 0..260u32 {
@@ -3357,7 +3413,7 @@ mod tests {
             // Ensure distinct monotonic last_seen_ms on fast machines for deterministic eviction check.
             if i == 0 {
                 if let Some(p) = state.peers.lock().unwrap().get_mut("0000000000000000") {
-                    p.last_seen_ms = 1;
+                    p.peer.last_seen_ms = 1;
                 }
             }
         }
@@ -3385,7 +3441,7 @@ mod tests {
             loopback_src,
         );
         let peers = state.peers.lock().unwrap();
-        let many_peer = peers.get("abcdef0123456789").expect("many-addrs peer");
+        let many_peer = &peers.get("abcdef0123456789").expect("many-addrs peer").peer;
         assert_eq!(many_peer.addrs.len(), MAX_BEACON_RAW_ADDRS);
         assert!(!many_peer.addrs.contains(&"10.0.0.17:21120".to_string()));
     }

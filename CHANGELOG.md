@@ -5,6 +5,19 @@ All notable changes to **iwRemote** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.10] - 2026-12-29
+
+### Fixed
+
+- **Deterministic Dual-NIC LAN Discovery & Gateway `senderIp` Filtering** (#16):
+  - Unified deterministic Tier 1 / Tier 2 / Tier 3 address resolution across Rust (`iwr-lan`), iOS Swift (`IwrLanPlugin`), Android Kotlin (`IwrLanPlugin`), and Web/Capacitor (`browser-adapter` / `capacitor-adapter`) so dual-NIC hosts preserve stable host priority order across alternating NIC beacons without `addrs[0]` flapping.
+  - Dropped unmatched same-`/24` RFC 1918 `senderIp` values caused by local router/gateway SNAT or multicast reflection while keeping cross-subnet NAT fallback at the tail and empty/loopback-only fallback at index `0`, and added deterministic IP tie-breaking for same-priority NICs in `enumerate_interface_info`.
+- **Unified Storage Deduplication & Legacy Self-Healing** (#16):
+  - Shared normalized `fingerprint` and overlapping `[addr, ...altAddrs]` identity matching and coalescing across `@iwr/protocol`, `browser-adapter`, `iwr-desktop` `store.rs`, `useConnect`, and `useViewerSession` so alternate NICs merge cleanly in Recent Connections and Address Book without duplicate rows while preserving explicit `mac` / `note` clearing when editing an existing bookmark by `id`.
+  - Synced verified LAN peer addresses into matching saved entries and cleaned stale same-subnet gateway IPs from `recents` and `altAddrs`.
+- **Cross-Section Device Deduplication (Home & Devices `"all"` Views)** (#16):
+  - Filtered online LAN peers out of Recent Connections in `ConnectCard` (desktop and mobile) and deduplicated across LAN, Address Book, and Recents on `DevicesPage`'s `"all"` tab with updated badge counts and mobile empty-card suppression, while keeping single-category tabs (`"lan"`, `"book"`, `"recents"`) complete for direct management and preserving the mobile 2-row card layout.
+
 ## [3.1.9] - 2026-12-29
 
 ### Fixed
@@ -170,6 +183,7 @@ Initial open-source release of **iwRemote**.
   - Bidirectional PNG image clipboard (`CHAN_CLIPBOARD_IMAGE`), recursive folder upload, streaming STORE ZIP download with byte-offset resume and non-overwriting `name (1).ext` rename.
   - Remote window workbench (`focus`, `maximize`, `left-half`, `right-half`, `minimize`), lossless `0x05` PNG capture, and Ed25519 + SHA-256 verified in-app self-updater.
 
+[3.1.10]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.10
 [3.1.9]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.9
 [3.1.8]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.8
 [3.1.7]: https://github.com/Weiney/iwRemote/releases/tag/v3.1.7

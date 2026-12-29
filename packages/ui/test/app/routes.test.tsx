@@ -140,6 +140,7 @@ describe("devices (全部 | 局域网在线 | 地址簿 | 最近连接)", () => 
     await a.upsertAddressBook({ id: "ab-1", addr: "192.168.1.88:21120", alias: "办公室" });
     await renderApp(a, "#/devices");
 
+    await user.click(await screen.findByRole("button", { name: "地址簿" }));
     const book = await screen.findByRole("region", { name: "地址簿" });
     await user.click(await within(book).findByRole("button", { name: "删除" }));
     await waitFor(() => expect(within(book).queryByText("办公室")).not.toBeInTheDocument());
@@ -157,6 +158,7 @@ describe("devices (全部 | 局域网在线 | 地址簿 | 最近连接)", () => 
     });
     await renderApp(a, "#/devices");
 
+    await user.click(await screen.findByRole("button", { name: "地址簿" }));
     const book = await screen.findByRole("region", { name: "地址簿" });
     await user.click(await within(book).findByRole("button", { name: "编辑" }));
 
@@ -218,7 +220,7 @@ describe("devices (全部 | 局域网在线 | 地址簿 | 最近连接)", () => 
     await user.click(within(dialog).getByRole("button", { name: "保存" }));
 
     const bookRegion = await screen.findByRole("region", { name: "地址簿" });
-    expect(await within(bookRegion).findByText("Office-PC")).toBeInTheDocument();
+    expect(within(bookRegion).queryByText("Office-PC")).not.toBeInTheDocument();
     // Saved peer's bookmark button switches to 编辑地址簿 and opens edit modal
     await user.click(within(lanRegion).getByRole("button", { name: "编辑地址簿" }));
     const editDialog = await screen.findByRole("dialog", { name: "编辑设备" });

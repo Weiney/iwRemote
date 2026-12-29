@@ -6,6 +6,7 @@ import { useCallback, useEffect, useReducer, useRef } from "react";
 import {
   CloseReasons,
   DEFAULT_DIRECT_PORT,
+  deviceAddresses,
   isDesktopScreenMode,
   normalizeHostAddr,
   randomId,
@@ -487,15 +488,13 @@ export function useViewerSession(sessionId: string): ViewerSession {
     const recordRecent = (p: IControllerPeer, info?: HostInfo | null) => {
       const h = info ?? p.hostInfo;
       const fp = h?.fingerprint || params.expectedFingerprint;
-      const matchedBook = findMatchingBookEntry(addressBookRef.current, {
-        fingerprint: fp,
-        addr: p.connectedAddr ?? params.addr,
-        altAddrs: params.altAddrs,
-      });
+      const addr = p.connectedAddr ?? params.addr;
+      const altAddrs = deviceAddresses({ addr }, params).slice(1);
+      const matchedBook = findMatchingBookEntry(addressBookRef.current, { fingerprint: fp, addr, altAddrs });
       void adapter
         .addRecent({
-          addr: p.connectedAddr ?? params.addr,
-          ...(params.altAddrs ? { altAddrs: params.altAddrs } : {}),
+          addr,
+          ...(altAddrs.length ? { altAddrs } : {}),
           ...(fp ? { fingerprint: fp } : {}),
           ...(matchedBook?.mac ? { mac: matchedBook.mac } : {}),
           name: h?.name || matchedBook?.alias.trim() || params.targetName || params.addr,

@@ -592,6 +592,25 @@ public class IwrLanPlugin: CAPPlugin, CAPBridgedPlugin {
         return (broadcasts, subnetHosts)
     }
 
+    private static func privateSubnet(_ addr: String) -> UInt32? {
+        var ip = in_addr()
+        guard let host = extractIpv4Host(addr), inet_pton(AF_INET, host, &ip) == 1 else { return nil }
+        let value = UInt32(bigEndian: ip.s_addr)
+        return isRfc1918Ipv4(value) ? value >> 8 : nil
+    }
+
+    private static func beaconHost(_ raw: String, port: Int) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !text.isEmpty, !text.contains(where: { $0.isWhitespace }) else { return nil }
+        let value = text.filter { $0 == ":" }.count > 1 && !text.hasPrefix("[") ? "[" + text + "]" : text
+        guard let parts = URLComponents(string: "http://" + value), let host = parts.host,
+              !host.isEmpty, parts.path.isEmpty, parts.user == nil, parts.query == nil, parts.fragment == nil,
+              host != "localhost", host != "[::1]", host != "::1", !host.hasPrefix("127."),
+              let resolvedPort = Optional(parts.port ?? port), (1...65535).contains(resolvedPort) else { return nil }
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[" + host + "]" : host
+        return formattedHost + ":" + String(resolvedPort)
+    }
+
     private static func runProbe(candidates: [String]) -> [[String: Any]] {
         let sock = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard sock >= 0 else { return [] }
@@ -653,6 +672,7 @@ public class IwrLanPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         var peersByFp: [String: [String: Any]] = [:]
+        var sendersByFp: [String: [String]] = [:]
         let deadline = Date().addingTimeInterval(listenWindowSec)
         var rxBuf = [UInt8](repeating: 0, count: 4096)
 
@@ -695,23 +715,30 @@ public class IwrLanPlugin: CAPPlugin, CAPBridgedPlugin {
                       let platform = obj["platform"] as? String, !platform.isEmpty else {
                     continue
                 }
-                let fp = fpRaw.lowercased()
+                let fp = fpRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let port = (obj["port"] as? NSNumber)?.intValue ?? defaultDirectPort
-                let rawAddrs = obj["addrs"] as? [String] ?? []
-
-                var addrs: [String] = []
-                if !senderIp.isEmpty {
-                    addrs.append("\\(senderIp):\\(port)")
-                }
-                for a in rawAddrs where !a.isEmpty && !addrs.contains(a) {
-                    addrs.append(a)
-                }
-                if let existing = peersByFp[fp], let existingAddrs = existing["addrs"] as? [String] {
-                    for a in existingAddrs where !addrs.contains(a) {
-                        addrs.append(a)
+                guard (1...65535).contains(port) else { continue }
+                var hostAddrs: [String] = []
+                for raw in obj["addrs"] as? [Any] ?? [] {
+                    if let text = raw as? String, let addr = beaconHost(text, port: port), !hostAddrs.contains(addr) {
+                        hostAddrs.append(addr)
                     }
                 }
-
+                var senders = sendersByFp[fp] ?? []
+                let sender = senderIp + ":" + String(port)
+                if !senderIp.isEmpty && !senders.contains(sender) {
+                    senders.append(sender)
+                    sendersByFp[fp] = senders
+                }
+                let subnets = Set(hostAddrs.compactMap(privateSubnet))
+                var addrs = hostAddrs.filter { senders.contains($0) }
+                addrs += hostAddrs.filter { !senders.contains($0) }
+                for addr in senders where !hostAddrs.contains(addr) {
+                    if !hostAddrs.isEmpty && addr.hasPrefix("127.") { continue }
+                    if let subnet = privateSubnet(addr), subnets.contains(subnet) { continue }
+                    addrs.append(addr)
+                }
+                guard !addrs.isEmpty else { continue }
                 let incomingMac = (obj["mac"] as? String).flatMap { Self.normalizeMac($0) }
                 let existingMac = peersByFp[fp]?["mac"] as? String
                 var peerRecord: [String: Any] = [
@@ -720,6 +747,8 @@ public class IwrLanPlugin: CAPPlugin, CAPBridgedPlugin {
                     "platform": platform,
                     "port": NSNumber(value: port),
                     "addrs": addrs,
+                    "hostAddrs": hostAddrs,
+                    "senders": senders,
                     "lastSeen": NSNumber(value: Int64(Date().timeIntervalSince1970 * 1000)),
                 ]
                 if let resolvedMac = incomingMac ?? existingMac {
@@ -2037,7 +2066,7 @@ function readMobileAppVersion() {
   } catch {
     // fallback below
   }
-  return "3.1.9";
+  return "3.1.10";
 }
 
 /**

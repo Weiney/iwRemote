@@ -1,10 +1,6 @@
-import { DEFAULT_DIRECT_PORT, normalizeHostAddr, type AddressBookEntry } from "@iwr/protocol";
+import { coalesceDevices, deviceAddresses, findDevice, type DeviceIdentity, type AddressBookEntry, type LanPeer, type RecentEntry } from "@iwr/protocol";
 
-export interface PeerIdentityTarget {
-  readonly fingerprint?: string;
-  readonly addr?: string;
-  readonly altAddrs?: readonly string[];
-  readonly addrs?: readonly string[];
+export interface PeerIdentityTarget extends DeviceIdentity {
   readonly fallbackName?: string;
 }
 
@@ -13,68 +9,42 @@ export interface PeerDisplayResolution {
   readonly matchedBook: AddressBookEntry | undefined;
 }
 
-function normalizeIdentityFingerprint(raw: string | undefined): string | undefined {
-  const clean = raw?.trim().toLowerCase();
-  return clean ? clean : undefined;
+export function findMatchingBookEntry(book: readonly AddressBookEntry[], target: PeerIdentityTarget) {
+  return findDevice(book, target);
 }
 
-function normalizeIdentityAddr(raw: string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  return normalizeHostAddr(trimmed, DEFAULT_DIRECT_PORT) ?? trimmed.toLowerCase();
-}
-
-function collectTargetAddrs(target: PeerIdentityTarget): Set<string> {
-  const addrs = new Set<string>();
-  const rawList = [target.addr, ...(target.altAddrs ?? []), ...(target.addrs ?? [])];
-  for (const raw of rawList) {
-    const norm = normalizeIdentityAddr(raw);
-    if (norm) addrs.add(norm);
-  }
-  return addrs;
-}
-
-/**
- * Finds the Address Book entry matching a peer target.
- *
- * Priority:
- * 1. Exact normalized `fingerprint` match across all book entries first.
- * 2. Normalized address fallback (`addr` / `altAddrs` / `addrs`), skipping any
- *    entry whose non-empty `fingerprint` conflicts with the target's `fingerprint`.
- */
-export function findMatchingBookEntry(
-  book: readonly AddressBookEntry[],
-  target: PeerIdentityTarget,
-): AddressBookEntry | undefined {
-  const targetFp = normalizeIdentityFingerprint(target.fingerprint);
-  if (targetFp) {
-    for (const entry of book) {
-      if (normalizeIdentityFingerprint(entry.fingerprint) === targetFp) {
-        return entry;
-      }
+export function deviceSections(peers: readonly LanPeer[], saved: readonly AddressBookEntry[], history: readonly RecentEntry[], all: boolean) {
+  const book = coalesceDevices(saved);
+  const recents = coalesceDevices(history);
+  const lan: LanPeer[] = [];
+  for (const peer of peers) {
+    const existing = findDevice(lan, peer);
+    if (existing) {
+      existing.addrs = deviceAddresses(existing, peer);
+      existing.mac ??= peer.mac;
+    } else {
+      lan.push({ ...peer });
     }
   }
-
-  const targetAddrs = collectTargetAddrs(target);
-  if (targetAddrs.size === 0) return undefined;
-
-  for (const entry of book) {
-    const entryFp = normalizeIdentityFingerprint(entry.fingerprint);
-    if (targetFp && entryFp && targetFp !== entryFp) {
-      continue;
+  if (!all) return { lan, book, recents };
+  for (const peer of lan) {
+    const bookmark = findDevice(book, peer);
+    if (bookmark) {
+      peer.addrs = deviceAddresses(peer, bookmark);
+      peer.mac ??= bookmark.mac;
     }
-    const primary = normalizeIdentityAddr(entry.addr);
-    if (primary && targetAddrs.has(primary)) {
-      return entry;
-    }
-    for (const alt of entry.altAddrs ?? []) {
-      const normAlt = normalizeIdentityAddr(alt);
-      if (normAlt && targetAddrs.has(normAlt)) {
-        return entry;
-      }
+    const recent = findDevice(recents, peer);
+    if (recent) {
+      peer.addrs = deviceAddresses(peer, recent);
+      peer.mac ??= recent.mac;
     }
   }
-  return undefined;
+  const offline = book.filter((entry) => !findDevice(lan, entry));
+  return {
+    lan,
+    book: offline,
+    recents: recents.filter((entry) => !findDevice(lan, entry) && !findDevice(offline, entry)),
+  };
 }
 
 /**

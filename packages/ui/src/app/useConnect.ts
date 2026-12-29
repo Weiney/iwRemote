@@ -1,6 +1,8 @@
 import { useCallback, useState } from "react";
 import {
   DEFAULT_DIRECT_PORT,
+  deviceAddresses,
+  findDevice,
   isDesktopScreenMode,
   normalizeFingerprint,
   normalizeHostAddr,
@@ -16,7 +18,6 @@ import {
   type VirtualDisplayPreset,
 } from "@iwr/protocol";
 import { useAdapter } from "../shared/context";
-import { findMatchingBookEntry } from "../shared/deviceIdentity";
 import { primeRemoteAudioContext } from "../viewer/useRemoteAudio";
 import { connectErrorKey } from "./format";
 import {
@@ -118,25 +119,12 @@ export function useConnect() {
             adapter.listRecents().catch(() => [] as RecentEntry[]),
             adapter.listLanPeers ? adapter.listLanPeers().catch(() => [] as LanPeer[]) : Promise.resolve([] as LanPeer[]),
           ]);
-          const matchedLanPeer =
-            (fp ? lanPeers.find((p) => p.fingerprint.trim().toLowerCase() === fp) : undefined) ??
-            lanPeers.find((p) => {
-              const pFp = p.fingerprint.trim().toLowerCase();
-              if (fp && pFp && pFp !== fp) return false;
-              return p.addrs.some((a) => (normalizeHostAddr(a, DEFAULT_DIRECT_PORT) ?? a) === normalized);
-            });
-          const existingRecent =
-            (fp ? existingRecents.find((r) => r.fingerprint?.trim().toLowerCase() === fp) : undefined) ??
-            existingRecents.find((r) => {
-              const rFp = r.fingerprint?.trim().toLowerCase();
-              if (fp && rFp && rFp !== fp) return false;
-              return (normalizeHostAddr(r.addr, DEFAULT_DIRECT_PORT) ?? r.addr) === normalized;
-            });
-          const matchedBook = findMatchingBookEntry(bookEntries, {
-            fingerprint: fp,
-            addr: normalized,
-            altAddrs: cleanAlts,
-          });
+          const target = { fingerprint: fp, addr: normalized, altAddrs: cleanAlts };
+          const matchedLanPeer = findDevice(lanPeers, target);
+          target.fingerprint ??= matchedLanPeer?.fingerprint;
+          const matchedBook = findDevice(bookEntries, target);
+          target.fingerprint ??= matchedBook?.fingerprint;
+          const existingRecent = findDevice(existingRecents, target);
           const resolvedTargetFp =
             normalizeFingerprint(fp) ??
             normalizeFingerprint(matchedLanPeer?.fingerprint) ??
@@ -190,7 +178,7 @@ export function useConnect() {
             if (fp) keysToClear.add(fp);
             for (const r of existingRecents) {
               const normR = normalizeHostAddr(r.addr, DEFAULT_DIRECT_PORT) ?? r.addr;
-              if (normR === normalized || (fp && r.fingerprint?.toLowerCase() === fp)) {
+              if (findDevice([r], target)) {
                 keysToClear.add(normR);
                 if (r.fingerprint) keysToClear.add(r.fingerprint.toLowerCase());
                 for (const a of r.altAddrs ?? []) {
@@ -227,8 +215,8 @@ export function useConnect() {
               await adapter.setSavedPassword(key, null);
             }
           }
-          const mergedAlts = cleanAlts.length > 0 ? cleanAlts : existingRecent?.altAddrs;
-          const mergedFp = fp ?? matchedLanPeer?.fingerprint.toLowerCase() ?? existingRecent?.fingerprint;
+          const mergedAlts = deviceAddresses(target, matchedLanPeer ?? {}, existingRecent ?? {}).slice(1);
+          const mergedFp = resolvedTargetFp;
           const resolvedMac =
             normalizeMacAddr(reqMac) ??
             normalizeMacAddr(matchedLanPeer?.mac) ??
